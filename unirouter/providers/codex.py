@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
-import ipaddress
 import json
 import re
 import time
@@ -18,6 +17,7 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from .. import http
+from ..media import download_image, is_public_url  # noqa: F401 - giữ tên cũ cho mã ngoài import
 from ..formats.responses import chat_to_responses
 from . import codex_auth
 from .base import CallContext, Event, Provider, ProviderError, Target, classify_http
@@ -153,50 +153,6 @@ def finalize_payload(provider: dict[str, Any], payload: dict[str, Any], requeste
         if k not in ALLOWED_FIELDS:
             payload.pop(k)
     return payload, lite
-
-
-async def is_public_url(url: str) -> bool:
-    """Chống SSRF: chỉ tải ảnh từ địa chỉ IP công khai."""
-    import socket
-    from urllib.parse import urlsplit
-
-    try:
-        parts = urlsplit(url)
-        if parts.scheme not in ("http", "https") or not parts.hostname:
-            return False
-        infos = await asyncio.get_running_loop().getaddrinfo(parts.hostname, parts.port or 443,
-                                                             type=socket.SOCK_STREAM)
-        for info in infos:
-            ip = ipaddress.ip_address(info[4][0])
-            if not ip.is_global:
-                return False
-        return bool(infos)
-    except Exception:
-        return False
-
-
-async def download_image(url: str, max_bytes: int = 10 * 1024 * 1024) -> tuple[str, bytes] | None:
-    """Tải ảnh từ URL công khai (chống SSRF). Trả (content-type, bytes) hoặc None nếu không tải được."""
-    try:
-        if not await is_public_url(url):
-            return None
-        async with http.client().stream("GET", url, timeout=15, follow_redirects=False) as resp:
-            # Chống DNS rebinding: kiểm tra lại IP thực sự đã kết nối (không tin lần phân giải trước)
-            stream = resp.extensions.get("network_stream")
-            peer = stream.get_extra_info("server_addr") if stream is not None else None
-            if peer and not ipaddress.ip_address(peer[0]).is_global and not http.via_proxy():
-                return None
-            ctype = resp.headers.get("content-type", "").split(";")[0].strip().lower()
-            if resp.status_code >= 300 or not ctype.startswith("image/"):
-                return None
-            data = bytearray()
-            async for chunk in resp.aiter_bytes():
-                data.extend(chunk)
-                if len(data) > max_bytes:
-                    return None
-        return ctype, bytes(data)
-    except Exception:
-        return None
 
 
 async def inline_remote_images(payload: dict[str, Any]) -> None:

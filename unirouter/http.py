@@ -1,11 +1,22 @@
-"""HTTP client dùng chung (giữ kết nối để giảm độ trễ, tiết kiệm RAM)."""
+"""HTTP client dùng chung (giữ kết nối để giảm độ trễ, tiết kiệm RAM).
+
+- `client()`: httpx cho provider tương thích OpenAI và tải ảnh.
+- `curl_session()`: curl_cffi giả lập fingerprint Chrome cho các provider "web" (ChatGPT, Gemini Web, Copilot).
+"""
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from . import config
 
+if TYPE_CHECKING:
+    from curl_cffi.requests import AsyncSession
+
 _client: httpx.AsyncClient | None = None
+_curl: AsyncSession | None = None
+_curl_stateless: AsyncSession | None = None
 
 
 def client() -> httpx.AsyncClient:
@@ -20,11 +31,39 @@ def client() -> httpx.AsyncClient:
     return _client
 
 
+def curl_session(stateless: bool = False) -> AsyncSession:
+    """Phiên curl_cffi dùng chung.
+
+    stateless=True: phiên KHÔNG lưu cookie server trả về (kể cả cookie lúc nâng cấp WebSocket), dùng cho provider
+    mà mỗi tài khoản phải tách biệt (Copilot). Gemini Web gửi cookie tường minh và truyền discard_cookies=True
+    trên từng request.
+    """
+    global _curl, _curl_stateless
+    from curl_cffi.requests import AsyncSession
+
+    if stateless:
+        if _curl_stateless is None:
+            _curl_stateless = AsyncSession(impersonate="chrome", timeout=config.REQUEST_TIMEOUT, discard_cookies=True)
+        return _curl_stateless
+    if _curl is None:
+        _curl = AsyncSession(impersonate="chrome", timeout=config.REQUEST_TIMEOUT)
+    return _curl
+
+
+def hv(url: str) -> dict[str, Any]:
+    """HTTP thường (chỉ khi test local với mock) cần ép HTTP/1.1; https để curl tự chọn."""
+    return {"http_version": "v1"} if url.startswith(("http://", "ws://")) else {}
+
+
 async def close() -> None:
-    global _client
+    global _client, _curl, _curl_stateless
     if _client is not None:
         await _client.aclose()
         _client = None
+    for sess in (_curl, _curl_stateless):
+        if sess is not None:
+            await sess.close()
+    _curl = _curl_stateless = None
 
 
 def error_message(raw: bytes | str, status: int) -> str:

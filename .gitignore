@@ -3,3 +3,5 @@ data/
 __pycache__/
 *.pyc
 .pytest_cache/
+# token Copilot do tools/copilot_login.py tạo
+copilot-session/

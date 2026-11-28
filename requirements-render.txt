@@ -1,0 +1,4 @@
+# Dùng cho bản chạy trên Render (hoặc host bất kỳ) lưu dữ liệu ở Postgres / Supabase qua DATABASE_URL.
+# Bản chạy SQLite (Botkeep, VPS) chỉ cần requirements.txt.
+-r requirements.txt
+psycopg[binary]>=3.2,<4

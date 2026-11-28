@@ -1,0 +1,24 @@
+# Blueprint Render: một web service Python gói free, dữ liệu lưu ở Postgres ngoài (Supabase) qua DATABASE_URL.
+# Render free xóa ổ đĩa mỗi lần khởi động lại / deploy, nên KHÔNG dùng SQLite ở đây.
+# Hướng dẫn đầy đủ: README → "Triển khai trên Render + Supabase".
+services:
+  - type: web
+    name: unirouter
+    runtime: python
+    plan: free
+    region: singapore          # nên trùng khu vực với project Supabase để truy vấn nhanh
+    buildCommand: pip install -r requirements-render.txt
+    startCommand: python main.py
+    healthCheckPath: /health
+    autoDeploy: true
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.8"
+      - key: ADMIN_PASSWORD
+        sync: false            # nhập trong dashboard Render
+      - key: SECRET_KEY
+        sync: false            # chuỗi ngẫu nhiên dài, KHÔNG được đổi sau khi đã thêm tài khoản
+      - key: DATABASE_URL
+        sync: false            # Supabase → Connect → Session pooler (cổng 5432)
+      - key: MASTER_API_KEY
+        sync: false

@@ -1,4 +1,4 @@
-"""Cấu hình từ biến môi trường. Mọi thứ khác chỉnh trong /admin và lưu SQLite."""
+"""Cấu hình từ biến môi trường. Mọi thứ khác chỉnh trong /admin và lưu vào SQLite hoặc Postgres."""
 from __future__ import annotations
 
 import base64
@@ -7,7 +7,7 @@ import os
 import secrets
 from pathlib import Path
 
-VERSION = "1.5.3"
+VERSION = "1.8.0"
 
 
 def load_dotenv(*paths: Path) -> list[str]:
@@ -49,6 +49,12 @@ def _env(name: str, default: str = "") -> str:
 DATA_DIR = Path(_env("DATA_DIR", "data")).resolve()
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "unirouter.db"
+# Postgres thay cho SQLite (vd Supabase, dùng Session pooler cổng 5432). Để trống = SQLite trong DATA_DIR.
+# Cần khi host không có ổ đĩa lâu dài (Render gói free xóa đĩa mỗi lần khởi động lại).
+DATABASE_URL = _env("DATABASE_URL")
+# Schema Postgres chứa bảng của UniRouter: tách khỏi bảng khác trong cùng project và không lộ qua Data API của Supabase.
+DATABASE_SCHEMA = _env("DATABASE_SCHEMA", "unirouter")
+ON_RENDER = bool(_env("RENDER"))  # Render tự đặt RENDER=true
 
 HOST = _env("HOST", "0.0.0.0")
 # Botkeep/Pterodactyl thường cấp cổng qua SERVER_PORT; các nền tảng khác dùng PORT.
@@ -61,11 +67,15 @@ MASTER_API_KEY = _env("MASTER_API_KEY")
 COOKIE_SECURE = _env("COOKIE_SECURE", "auto").lower()  # auto | true | false
 
 # Địa chỉ public của app (vd https://ai.example.com), dùng tạo link ảnh. Để trống = lấy từ request.
-PUBLIC_URL = _env("PUBLIC_URL").rstrip("/")
+PUBLIC_URL = (_env("PUBLIC_URL") or _env("RENDER_EXTERNAL_URL")).rstrip("/")
 
 # Proxy riêng cho Gemini Web (một số IP datacenter bị Google bắt xác minh; để trống = đi thẳng).
 GEMINI_WEB_PROXY = _env("GEMINI_WEB_PROXY")
+# Proxy riêng cho Microsoft Copilot (copilot.com / substrate.office.com / login.microsoftonline.com).
+COPILOT_PROXY = _env("COPILOT_PROXY")
 
+# Kích thước body request tối đa (MB). Gemini Web / Copilot nhận ảnh tới 20 MB, base64 làm to thêm ~33%.
+MAX_BODY_MB = float(_env("MAX_BODY_MB", "30"))
 REQUEST_TIMEOUT = float(_env("REQUEST_TIMEOUT", "300"))
 CONNECT_TIMEOUT = float(_env("CONNECT_TIMEOUT", "15"))
 LOG_LEVEL = _env("LOG_LEVEL", "info")
@@ -80,6 +90,11 @@ def _load_secret() -> str:
     value = _env("SECRET_KEY")
     if value:
         return value
+    if DATABASE_URL:
+        # Dữ liệu nằm ở Postgres nhưng file secret.key nằm trên đĩa của host: đĩa bị xóa là mất khóa, không giải mã
+        # được token đã lưu. Bắt buộc đặt cố định qua biến môi trường.
+        raise RuntimeError("Đã đặt DATABASE_URL thì phải đặt SECRET_KEY cố định trong biến môi trường. Tạo bằng: "
+                           "python -c \"import secrets; print(secrets.token_urlsafe(48))\"")
     path = DATA_DIR / "secret.key"
     if path.exists():
         return path.read_text().strip()

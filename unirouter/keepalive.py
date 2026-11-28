@@ -5,6 +5,8 @@
   refresh token; refresh quá dày làm tăng nguy cơ dùng nhầm token cũ -> bị thu hồi cả phiên.
 - Gemini Web (cookie): Google xoay __Secure-1PSIDTS liên tục; để lâu không xoay thì phiên chết.
   Ta chủ động xoay cookie định kỳ và LƯU lại vào DB.
+- Copilot (Microsoft): access token sống ~8 giờ, làm mới bằng refresh token khi còn dưới 30 phút.
+  Refresh token bị thu hồi thì ghi nhớ như Codex, không thử lại mỗi 10 phút.
 
 Chạy nhẹ: thức dậy mỗi 10 phút, chỉ gọi mạng cho connection tới hạn. Với Gemini, mỗi lượt chỉ là
 một POST RotateCookies nhỏ; tải trang /app để kiểm tra phiên còn sống chỉ làm mỗi giờ một lần. Lỗi được nuốt và ghi vào
@@ -19,7 +21,7 @@ from typing import Any
 
 from . import config
 from .db import now_ms
-from .providers import codex_auth, gemini_web_auth
+from .providers import codex_auth, copilot_auth, gemini_web_auth
 from .providers.base import ProviderError
 
 log = logging.getLogger("unirouter.keepalive")
@@ -72,6 +74,8 @@ class Keepalive:
                     await self._codex(c, now)
                 elif provider["type"] == "gemini_web":
                     await self._gemini(c, now)
+                elif provider["type"] == "copilot":
+                    await self._copilot(c, now)
             except ProviderError as e:
                 self.store.set_connection_error(c["id"], f"[{e.status}] {e.message}"[:300])
                 log.info("keepalive %s: %s", c["label"], e.message[:160])
@@ -92,6 +96,22 @@ class Keepalive:
             await codex_auth.ensure_access_token(self.store, c, force=True)
         except ProviderError as e:
             if e.cooldown >= CODEX_FATAL_COOLDOWN:
+                self._dead_refresh[c["id"]] = secret["refresh_token"]
+            raise
+        self._dead_refresh.pop(c["id"], None)
+
+    async def _copilot(self, c: dict[str, Any], now: int) -> None:
+        secret = self.store.connection_secret(c["id"])
+        if not secret.get("refresh_token"):
+            return
+        if self._dead_refresh.get(c["id"]) == secret["refresh_token"]:
+            return
+        if int(secret.get("expires_at") or 0) - now > copilot_auth.REFRESH_LEAD_MS:
+            return
+        try:
+            await copilot_auth.ensure_access_token(self.store, c)
+        except ProviderError as e:
+            if e.cooldown >= copilot_auth.FATAL_COOLDOWN:
                 self._dead_refresh[c["id"]] = secret["refresh_token"]
             raise
         self._dead_refresh.pop(c["id"], None)

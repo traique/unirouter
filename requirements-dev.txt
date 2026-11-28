@@ -1,0 +1,7 @@
+pytest>=8
+openai>=1.40
+anthropic>=0.34
+ruff>=0.6
+psycopg[binary]>=3.2,<4
+# upstream giả lập trong test đọc form (OAuth token endpoint)
+python-multipart>=0.0.9

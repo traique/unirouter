@@ -1,0 +1,18 @@
+services:
+  unirouter:
+    build: .
+    image: unirouter
+    ports:
+      - "20128:20128"
+    environment:
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?Đặt ADMIN_PASSWORD trong .env}"
+      SECRET_KEY: "${SECRET_KEY:?Đặt SECRET_KEY trong .env (python -c 'import secrets;print(secrets.token_urlsafe(48))')}"
+      ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
+      MASTER_API_KEY: "${MASTER_API_KEY:-}"
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+      GEMINI_WEB_PROXY: "${GEMINI_WEB_PROXY:-}"
+      COPILOT_PROXY: "${COPILOT_PROXY:-}"
+      MAX_BODY_MB: "${MAX_BODY_MB:-30}"
+    volumes:
+      - ./data:/app/data
+    restart: unless-stopped

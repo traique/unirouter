@@ -13,6 +13,30 @@ sys.path.insert(0, str(ROOT))
 TMP = tempfile.mkdtemp(prefix="unirouter-test-")
 os.environ.update({"DATA_DIR": TMP, "MASTER_API_KEY": "master-test", "ADMIN_PASSWORD": "pw", "ADMIN_USERNAME": "admin",
                    "SECRET_KEY": "test-secret", "COOKIE_SECURE": "false"})
+for _k in ("RENDER", "RENDER_EXTERNAL_URL", "PUBLIC_URL", "DATABASE_URL"):
+    os.environ.pop(_k, None)
+# Đặt TEST_DATABASE_URL (vd postgresql://postgres:pw@127.0.0.1:5432/unirouter_test) để chạy CẢ bộ test trên Postgres.
+# Mỗi lần chạy dùng một schema riêng và xóa schema đó khi xong.
+TEST_PG = os.environ.get("TEST_DATABASE_URL", "").strip()
+PG_SCHEMA = f"unirouter_test_{os.getpid()}"
+if TEST_PG:
+    os.environ["DATABASE_URL"] = TEST_PG
+    os.environ["DATABASE_SCHEMA"] = PG_SCHEMA
+
+
+def drop_pg_schema(url: str, schema: str) -> None:
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as c:
+        c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if TEST_PG:
+        try:
+            drop_pg_schema(TEST_PG, PG_SCHEMA)
+        except Exception as e:  # noqa: BLE001
+            print(f"không xóa được schema test {PG_SCHEMA}: {e}")
 
 import uvicorn  # noqa: E402
 
@@ -40,6 +64,7 @@ def env():
     from tests import mock_upstream
     from unirouter.app import create_app
     from unirouter.providers import codex_auth, gemini_web
+    from unirouter.providers import copilot_protocol as cp
     from unirouter.providers import gemini_web_auth as gwa
 
     up_port = free_port()
@@ -53,6 +78,10 @@ def env():
     gemini_web.BASE = up
     gemini_web.STREAM_PATH = "/gw/stream"
     gemini_web.UPLOAD_URL = up + "/gw/upload"
+    # Trỏ Copilot vào mock (hub WebSocket + token + upload)
+    cp.CHATHUB_URL = f"ws://127.0.0.1:{up_port}/cp/hub/{{oid}}@{{tenant}}"
+    cp.TOKEN_URL = up + "/cp/token"
+    cp.UPLOAD_URL = up + "/cp/upload"
 
     app = create_app()
     st = app.state.app
@@ -73,9 +102,22 @@ def env():
                               "base_url": up + "/gw", "models": ["gemini-web"], "options": {"temporary_chats": True}})
     st.store.add_connection("gemini-web", "gw-1", {"cookies": {"__Secure-1PSID": "GOODPSID", "SID": "x"}, "rotated_at": 0},
                             {"cookie_fp": "GOODPS…"})
+    # access token "cp-old" không phải JWT -> hub từ chối 403 -> provider phải tự làm mới bằng refresh token
+    st.store.add_connection("ms-copilot", "cp-1", {"access_token": "cp-old", "refresh_token": "cp-rt-0",
+                                                "oid": mock_upstream.CP_OID, "anchor": f"Oid:{mock_upstream.CP_OID}@t",
+                                                "expires_at": int(time.time() * 1000) + 8 * 3600_000,
+                                                "refreshed_at": int(time.time() * 1000)},
+                            {"account_id": mock_upstream.CP_OID})
     port = free_port()
     serve(app, port)
     return {"base": f"http://127.0.0.1:{port}", "app": app, "st": st, "mock": mock_upstream, "up": up}
+
+
+def run_in_app(env, coro, timeout: float = 30):
+    """Chạy một coroutine trên event loop của app đang phục vụ (session curl_cffi/httpx gắn với loop đó)."""
+    import asyncio
+
+    return asyncio.run_coroutine_threadsafe(coro, env["app"].state.loop).result(timeout)
 
 
 @pytest.fixture()

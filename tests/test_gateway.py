@@ -410,7 +410,7 @@ def test_restricted_key_no_default_fallback(env):
 
 def test_ssrf_guard():
     import asyncio
-    from unirouter.providers.codex import is_public_url
+    from unirouter.media import is_public_url
     assert not asyncio.run(is_public_url("http://127.0.0.1/x.png"))
     assert not asyncio.run(is_public_url("http://169.254.169.254/latest"))
     assert not asyncio.run(is_public_url("file:///etc/passwd"))
@@ -1084,29 +1084,18 @@ def test_gemini_cite_markers_removed():
 
 
 def test_keepalive_rotates_gemini_and_skips_fresh_codex(env):
-    import asyncio
+    from tests.conftest import run_in_app
     from unirouter.keepalive import Keepalive
-    from unirouter.providers import codex_auth as ca
-    from unirouter.providers import gemini_web_auth as gwa
     st, mock = env["st"], env["mock"]
     ka = Keepalive(st.store)
-
-    def fresh_clients():  # asyncio.run tạo loop mới; session/khóa của loop server không dùng chéo được
-        gwa._session, ca._session = None, None
-        gwa._locks.clear()
-        ca._locks.clear()
-
-    fresh_clients()
     rot_before, refresh_before = mock.gw_state["rotations"], mock.calls.get("refresh", 0)
-    asyncio.run(ka._run_once())
+    run_in_app(env, ka._run_once())
     assert mock.gw_state["rotations"] > rot_before          # Gemini: đã xoay
     assert mock.calls.get("refresh", 0) == refresh_before   # Codex vừa refresh gần đây -> không đụng
     # Lượt kế tiếp ngay sau đó: không xoay lại (chưa tới hạn 9 phút), không tải trang lại
     rot_mid = mock.gw_state["rotations"]
-    fresh_clients()
-    asyncio.run(ka._run_once())
+    run_in_app(env, ka._run_once())
     assert mock.gw_state["rotations"] == rot_mid
-    fresh_clients()
 
 
 def test_keepalive_stops_retrying_revoked_codex_refresh(monkeypatch):
@@ -1188,17 +1177,16 @@ def test_gemini_web_cookies_not_shared_between_accounts(env):
     st.store.add_connection("gemini-web", "gw-2", {"cookies": {"__Secure-1PSID": "OTHERPSID"}, "rotated_at": 0}, {"cookie_fp": "OTHER"})
     c2 = next(c for c in st.store.connections.values() if c["label"] == "gw-2")
     try:
-        import asyncio
+        from tests.conftest import run_in_app
         from unirouter.providers import gemini_web_auth as gwa
-        gwa._session = None; gwa._locks.clear()
-        sess = asyncio.run(gwa.ensure_session(st.store, c2, None, force_rotate=True, refresh_page=True))
+        sess = run_in_app(env, gwa.ensure_session(st.store, c2, None, force_rotate=True, refresh_page=True))
         assert sess["cookies"]["__Secure-1PSID"] == "OTHERPSID"
         # cookie xoay của gw-2 nằm trong secret của gw-2, không rò sang gw-1
         c1 = next(c for c in st.store.connections.values() if c["label"] == "gw-1")
         assert st.store.connection_secret(c1["id"])["cookies"]["__Secure-1PSID"] != "OTHERPSID"
-        gwa._session = None; gwa._locks.clear()
     finally:
         st.store.delete_connection(c2["id"])
+        st.forget_connection(c2["id"])
 
 
 def test_gemini_rotation_ignores_deletions_and_foreign_cookies():
@@ -1273,7 +1261,7 @@ def test_gemini_signed_out_message_is_specific(env, admin):
 def test_gemini_cookie_lifetime_is_recorded(env, admin):
     """Dán cookie -> bắt đầu đo; còn chạy -> ghi mốc; Google từ chối xoay -> kiểm tra ngay, ghi lúc chết;
     dán cookie mới -> phiên cũ vào lịch sử với tuổi thọ."""
-    import asyncio
+    from tests.conftest import run_in_app
     from unirouter.keepalive import Keepalive
     from unirouter.providers import gemini_web_auth as gwa
     st, mock = env["st"], env["mock"]
@@ -1293,13 +1281,11 @@ def test_gemini_cookie_lifetime_is_recorded(env, admin):
         mock.gw_state["cookie_dead"] = True
         ka = Keepalive(st.store)
         ka._validated[cid] = 10 ** 15  # chưa tới lượt kiểm tra mỗi giờ: phải nhờ tín hiệu xoay thất bại
-        gwa._session = None; gwa._locks.clear()
-        asyncio.run(ka._gemini(st.store.connections[cid], gwa._now()))
+        run_in_app(env, ka._gemini(st.store.connections[cid], gwa._now()))
     except Exception as e:  # keepalive báo lỗi qua ProviderError là đúng
         assert "đăng xuất" in str(e)
     finally:
         mock.gw_state["cookie_dead"] = False
-        gwa._session = None; gwa._locks.clear()
     try:
         sess = st.store.connections[cid]["meta"]["session"]
         assert sess["died"] and sess["reason"] == "signed_out"
@@ -1375,3 +1361,53 @@ def test_key_providers_migrates_old_db(tmp_path):
     store = Store(str(path))
     k = store.keys["h"]
     assert k["providers"] is None and k["provider_mode"] == "only"
+
+
+def test_body_limit(env):
+    import httpx
+    from unirouter import config as _cfg
+    big = "x" * int(_cfg.MAX_BODY_MB * 1024 * 1024 + 10)
+    r = httpx.post(env["base"] + "/v1/chat/completions", headers={"Authorization": "Bearer master-test"},
+                   json={"model": "mk/ok", "messages": [{"role": "user", "content": big}]}, timeout=30)
+    assert r.status_code == 413
+    assert "MB" in r.json()["error"]["message"]
+    # Anthropic format giữ đúng định dạng lỗi
+    r = httpx.post(env["base"] + "/v1/messages", headers={"x-api-key": "master-test"},
+                   json={"model": "mk/ok", "max_tokens": 5, "messages": [{"role": "user", "content": big}]}, timeout=30)
+    assert r.status_code == 413 and r.json()["type"] == "error"
+
+
+def test_admin_static_assets_served(env):
+    import re
+    import httpx
+    html = httpx.get(env["base"] + "/admin").text
+    assets = re.findall(r'/admin/static/([\w.-]+)\?v=([\w.]+)', html)
+    assert {a for a, _ in assets} >= {"admin.css", "core.js", "providers.js", "admin.js"}
+    assert all(v != "__VER__" for _, v in assets)
+    for name, _ in assets:
+        r = httpx.get(env["base"] + f"/admin/static/{name}")
+        assert r.status_code == 200 and r.text.strip(), name
+        assert ("javascript" if name.endswith(".js") else "css") in r.headers["content-type"]
+    assert httpx.get(env["base"] + "/admin/static/..%2Fadmin.html").status_code == 404
+    assert httpx.get(env["base"] + "/admin/static/nope.js").status_code == 404
+
+
+def test_usage_hourly_matches_raw(env):
+    """Bảng usage_hourly tổng hợp lúc ghi phải khớp nhật ký thô; Tổng quan 24 giờ đọc từ bảng này."""
+    st = env["st"]
+    oa(env).chat.completions.create(model="mk/ok", messages=[{"role": "user", "content": "x"}])
+    st.usage.flush()
+    raw = st.store.q("SELECT COUNT(*) n, SUM(CASE WHEN status<400 THEN 1 ELSE 0 END) ok, "
+                     "SUM(COALESCE(input_tokens,0)) inp FROM usage")[0]
+    agg = st.store.q("SELECT SUM(n) n, SUM(ok) ok, SUM(inp) inp FROM usage_hourly")[0]
+    assert (raw["n"], raw["ok"], raw["inp"]) == (agg["n"], agg["ok"], agg["inp"])
+    s24 = st.usage.stats(24)
+    s1 = st.usage.stats(1)
+    assert s24["total"]["n"] >= s1["total"]["n"] > 0 and s24["bucket_ms"] == 3600_000 and s1["bucket_ms"] == 300_000
+    assert any(r["provider"] == "mock" and r["model"] == "ok" for r in s24["by_model"])
+    assert any(r["key_name"] == "master" for r in s24["by_key"])
+    # DB cũ không có usage_hourly: backfill một lần từ nhật ký thô
+    st.store.x("DELETE FROM usage_hourly")
+    st.store._backfill_hourly()
+    agg2 = st.store.q("SELECT SUM(n) n, SUM(ok) ok FROM usage_hourly")[0]
+    assert (agg2["n"], agg2["ok"]) == (raw["n"], raw["ok"])

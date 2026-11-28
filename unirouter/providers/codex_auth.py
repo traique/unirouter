@@ -11,8 +11,7 @@ import json
 import time
 from typing import Any
 
-from curl_cffi.requests import AsyncSession
-
+from .. import http
 from .base import ProviderError
 
 AUTH_BASE = "https://auth.openai.com"
@@ -30,24 +29,13 @@ USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
 # Access token sống ~1h. Chỉ refresh khi còn <10 phút: refresh quá sớm/quá thường
 # làm xoay refresh token liên tục, dùng lại token cũ sẽ bị OpenAI thu hồi cả phiên.
 REFRESH_LEAD_MS = 10 * 60 * 1000
-IMPERSONATE = "chrome"
-
-_session: AsyncSession | None = None
 _locks: dict[str, asyncio.Lock] = {}
+session = http.curl_session  # phiên curl_cffi dùng chung (giả lập Chrome)
+hv = http.hv
 
 
-def session() -> AsyncSession:
-    global _session
-    if _session is None:
-        _session = AsyncSession(impersonate=IMPERSONATE, timeout=300)
-    return _session
-
-
-async def close() -> None:
-    global _session
-    if _session is not None:
-        await _session.close()
-        _session = None
+def forget(cid: str) -> None:
+    _locks.pop(cid, None)
 
 
 async def abort_response(resp: Any) -> None:
@@ -59,9 +47,10 @@ async def abort_response(resp: Any) -> None:
         task = getattr(resp, "astream_task", None)
         if task is not None and not task.done():
             curl = getattr(resp, "curl", None)
-            if curl is not None and _session is not None and getattr(_session, "acurl", None) is not None:
+            sess = http._curl
+            if curl is not None and sess is not None and getattr(sess, "acurl", None) is not None:
                 try:
-                    _session.acurl.remove_handle(curl)
+                    sess.acurl.remove_handle(curl)
                 except Exception:
                     pass
             try:
@@ -70,11 +59,6 @@ async def abort_response(resp: Any) -> None:
                 task.cancel()
     except Exception:
         pass
-
-
-def hv(url: str) -> dict[str, Any]:
-    """HTTP thường (chỉ dùng khi test local) không nâng cấp h2c được -> ép HTTP/1.1."""
-    return {"http_version": "v1"} if url.startswith("http://") else {}
 
 
 def decode_jwt(token: str) -> dict[str, Any]:

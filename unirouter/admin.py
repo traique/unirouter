@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hmac
 import os
-import sqlite3
 import tempfile
 import time
 import uuid
@@ -18,7 +17,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from . import config
 from .db import now_ms
 from .formats.chat import ChatWriter
-from .providers import codex_auth, gemini_web_auth
+from .providers import codex_auth, copilot_auth, gemini_web_auth
 from .providers.base import CallContext, ProviderError, Target
 from .router import GatewayError
 
@@ -28,6 +27,8 @@ SESSION_MAX_AGE = 12 * 3600
 _signer = URLSafeTimedSerializer(config.SECRET_KEY, salt="admin-session")
 _fails: dict[str, list[float]] = {}
 HTML_PATH = Path(__file__).parent / "static" / "admin.html"
+STATIC_DIR = Path(__file__).parent / "static" / "admin"
+STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 
 
 def S(request: Request):
@@ -71,7 +72,8 @@ def mask(value: str | None) -> str:
 @router.get("/admin", response_class=HTMLResponse)
 @router.get("/admin/", response_class=HTMLResponse)
 async def admin_page() -> HTMLResponse:
-    return HTMLResponse(HTML_PATH.read_text(encoding="utf-8"), headers={
+    html = HTML_PATH.read_text(encoding="utf-8").replace("__VER__", config.VERSION)
+    return HTMLResponse(html, headers={
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
@@ -79,6 +81,16 @@ async def admin_page() -> HTMLResponse:
         "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
                                    "img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     })
+
+
+@router.get("/admin/static/{name}")
+async def admin_static(name: str):
+    """CSS/JS của trang quản trị (tách theo tab trong static/admin/). Không nhạy cảm nên không cần đăng nhập."""
+    path = STATIC_DIR / name
+    if "/" in name or ".." in name or path.suffix not in STATIC_TYPES or not path.is_file():
+        raise HTTPException(404, "Không có file này")
+    return FileResponse(path, media_type=STATIC_TYPES[path.suffix],
+                        headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/admin/api/login")
@@ -146,6 +158,7 @@ def connection_view(st, c: dict[str, Any]) -> dict[str, Any]:
     if "access_token" in secret or "refresh_token" in secret:
         view["expires_at"] = secret.get("expires_at")
         view["has_refresh"] = bool(secret.get("refresh_token"))
+        view["refreshed_at"] = secret.get("refreshed_at")
     if "cookies" in secret:
         view["cookie_fp"] = (c.get("meta") or {}).get("cookie_fp") or "set"
         view["rotated_at"] = secret.get("rotated_at")
@@ -167,12 +180,16 @@ def connection_view(st, c: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/admin/api/overview")
 async def overview(request: Request, hours: int = 24):
+    import asyncio
+
     require_admin(request)
     st = S(request)
-    stats = st.usage.stats(max(1, min(hours, 24 * 30)))
+    await st.usage.aflush()
+    stats = await asyncio.to_thread(st.usage.stats, max(1, min(hours, 24 * 30)))
     conns = list(st.store.connections.values())
     return {
         "version": config.VERSION,
+        "storage": st.store.kind,
         "stats": stats,
         "counts": {
             "providers": sum(1 for p in st.store.providers.values() if p["enabled"] and st.store.provider_connections(p["id"])),
@@ -187,6 +204,9 @@ async def overview(request: Request, hours: int = 24):
 
 def warnings(st) -> list[str]:
     out = []
+    if config.ON_RENDER and st.store.kind == "sqlite":
+        out.append("Đang chạy trên Render nhưng dữ liệu lưu trong SQLite trên đĩa tạm: Render xóa đĩa mỗi lần khởi động "
+                   "lại hoặc deploy, nên tài khoản và API key sẽ mất. Đặt DATABASE_URL (vd Supabase Session pooler).")
     if not config.SECRET_FROM_ENV:
         out.append("SECRET_KEY đang tự sinh và lưu trong data/secret.key. Nên đặt biến môi trường SECRET_KEY "
                    "để token đã mã hóa không mất khi thư mục data bị xóa.")
@@ -365,6 +385,8 @@ async def add_connection(pid: str, request: Request):
         raise HTTPException(400, "ChatGPT dùng đăng nhập thiết bị hoặc nhập auth.json")
     if p["type"] == "gemini_web":
         raise HTTPException(400, "Gemini Web dùng nút \"Dán cookie\"")
+    if p["type"] == "copilot":
+        raise HTTPException(400, "Copilot dùng nút \"Dán token\"")
     keys = [k.strip() for k in str(data.get("api_key") or "").replace(",", "\n").split("\n") if k.strip()]
     if not keys:
         raise HTTPException(400, "Nhập ít nhất 1 API key (mỗi dòng 1 key để thêm nhiều)")
@@ -411,7 +433,7 @@ async def delete_connection(cid: str, request: Request):
     require_admin(request)
     st = S(request)
     st.store.delete_connection(cid)
-    st.health.reset(cid)
+    st.forget_connection(cid)
     return {"ok": True}
 
 
@@ -685,6 +707,44 @@ async def gemini_web_cookie(request: Request):
     return {"ok": True, "connection_id": cid}
 
 
+# ------------------------------------------------------------------ copilot token
+@router.post("/admin/api/copilot/import")
+async def copilot_import(request: Request):
+    """Dán token.json (từ tools/copilot_login.py hoặc copilot-server) -> tạo/cập nhật tài khoản Copilot."""
+    require_admin(request)
+    st = S(request)
+    data = await request.json()
+    pid = str(data.get("provider_id") or "ms-copilot")
+    provider = st.store.providers.get(pid)
+    if not provider or provider["type"] != "copilot":
+        raise HTTPException(400, "Provider không phải Copilot")
+    try:
+        secret = copilot_auth.parse_import(str(data.get("text") or ""))
+    except ValueError as e:
+        raise HTTPException(400, f"Không đọc được dữ liệu: {e}") from e
+    if not secret.get("access_token") or not secret.get("oid") or \
+            int(secret.get("expires_at") or 0) - now_ms() < copilot_auth.REFRESH_LEAD_MS:
+        # Access token thiếu/sắp hết hạn, hoặc chưa biết oid: đổi refresh token lấy bộ token mới ngay.
+        try:
+            secret = await copilot_auth.refresh_tokens(secret)
+        except ProviderError as e:
+            raise HTTPException(502, e.message) from e
+    meta = copilot_auth.account_info(secret)
+    target_id = str(data.get("connection_id") or "")
+    label = str(data.get("label") or "").strip()
+    for c in st.store.provider_connections(pid):
+        if c["id"] == target_id or (not target_id and c["meta"].get("account_id") == meta.get("account_id")):
+            if label:
+                st.store.update_connection(c["id"], {"label": label[:100]})
+            st.store.update_connection_secret(c["id"], secret, {**c["meta"], **meta})
+            st.store.update_connection(c["id"], {"enabled": True})
+            st.health.reset(c["id"])
+            return {"ok": True, "connection_id": c["id"], "email": meta.get("email")}
+    name = label or meta.get("email") or f"Copilot {time.strftime('%d/%m %H:%M')}"
+    cid = st.store.add_connection(pid, name, secret, meta)["id"]
+    return {"ok": True, "connection_id": cid, "email": meta.get("email")}
+
+
 # ------------------------------------------------------------------ combos
 @router.get("/admin/api/combos")
 async def list_combos(request: Request):
@@ -723,13 +783,17 @@ async def delete_combo(name: str, request: Request):
 # ------------------------------------------------------------------ api keys
 @router.get("/admin/api/keys")
 async def list_keys(request: Request):
+    import asyncio
+
     require_admin(request)
     st = S(request)
-    st.usage.flush()
+    await st.usage.aflush()
     since = now_ms() - 24 * 3600_000
-    stats = {r["key_id"]: dict(r) for r in st.store.q(
-        "SELECT key_id, COUNT(*) n, SUM(status>=400) err, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
-        "FROM usage WHERE ts>=? AND key_id IS NOT NULL GROUP BY key_id", (since,))}
+    rows = await asyncio.to_thread(
+        st.store.q, "SELECT key_id, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) err, "
+        "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
+        "FROM usage WHERE ts>=? AND key_id IS NOT NULL GROUP BY key_id", (since,))
+    stats = {r["key_id"]: dict(r) for r in rows}
     out = []
     for key in sorted(st.store.keys.values(), key=lambda k: k["created_at"]):
         item = {k: v for k, v in key.items() if k != "key_hash"}
@@ -769,7 +833,9 @@ async def update_key(kid: str, request: Request):
 @router.delete("/admin/api/keys/{kid}")
 async def delete_key(kid: str, request: Request):
     require_admin(request)
-    S(request).store.delete_key(kid)
+    st = S(request)
+    st.store.delete_key(kid)
+    st.limiter.forget(kid)
     return {"ok": True}
 
 
@@ -790,7 +856,7 @@ async def save_settings(request: Request):
         if k in data:
             clean[k] = bool(data[k])
     for k, lo, hi in (("usage_retention_days", 1, 90), ("usage_max_rows", 1000, 500000),
-                      ("breaker_threshold", 1, 20), ("breaker_cooldown", 5, 3600)):
+                      ("hourly_retention_days", 7, 730), ("breaker_threshold", 1, 20), ("breaker_cooldown", 5, 3600)):
         if k in data:
             clean[k] = max(lo, min(hi, int(data[k])))
     if "default_model" in data:
@@ -803,21 +869,25 @@ async def save_settings(request: Request):
 # ------------------------------------------------------------------ backup
 @router.get("/admin/api/backup")
 async def backup(request: Request):
-    """Tải bản sao SQLite (token/API key trong đó vẫn được mã hóa bằng SECRET_KEY)."""
+    """Tải bản sao dạng file SQLite (token/API key trong đó vẫn được mã hóa bằng SECRET_KEY).
+
+    Chạy Postgres thì dữ liệu được chép ra một file SQLite mới, nên bản sao luôn cùng định dạng và khôi phục được
+    vào cả hai loại (xem python -m unirouter.dbcopy).
+    """
+    import asyncio
+
     require_admin(request)
     st = S(request)
-    st.usage.flush()
+    await st.usage.aflush()
     fd, tmp = tempfile.mkstemp(suffix=".db")
     os.close(fd)
+    if st.store.kind != "sqlite":
+        os.remove(tmp)  # Store mới tự tạo file
     try:
-        dst = sqlite3.connect(tmp)
-        try:
-            with st.store.lock:
-                st.store.conn.backup(dst)
-        finally:
-            dst.close()
+        await asyncio.to_thread(st.store.backup_to, tmp)
     except Exception:
-        os.remove(tmp)
+        if os.path.exists(tmp):
+            os.remove(tmp)
         raise
     name = time.strftime("unirouter-%Y%m%d-%H%M.db")
     return FileResponse(tmp, filename=name, media_type="application/octet-stream",

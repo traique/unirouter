@@ -163,8 +163,8 @@ def detect(text: str):
         return git_diff
     if RE_BUILD.search(head):
         return build_output
-    non_empty = [l for l in head.split("\n") if l.strip()]
-    if any(_grep_line(l) for l in non_empty[:5]):
+    non_empty = [ln for ln in head.split("\n") if ln.strip()]
+    if any(_grep_line(ln) for ln in non_empty[:5]):
         return grep
     if len(non_empty) >= 5:
         return lambda t: smart_truncate(dedup_log(t))
