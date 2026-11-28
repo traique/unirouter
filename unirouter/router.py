@@ -221,7 +221,7 @@ class Router:
         return False
 
     # Provider không làm được tool calling đáng tin -> bỏ khỏi "auto" khi request có tools.
-    NO_TOOL_TYPES = {"gemini_web"}
+    NO_TOOL_TYPES = {"gemini_web", "copilot"}
 
     async def open(self, ctx: CallContext, requested: str, allow_default: bool = True,
                    key: dict[str, Any] | None = None) -> Stream:

@@ -50,6 +50,10 @@ async def close() -> None:
         _session = None
 
 
+def forget(cid: str) -> None:
+    _locks.pop(cid, None)
+
+
 async def abort_response(resp: Any) -> None:
     """Đóng stream curl_cffi NGAY (aclose() mặc định đợi tải hết body -> tốn quota khi client đã ngắt)."""
     try:

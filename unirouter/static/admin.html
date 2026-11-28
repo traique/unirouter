@@ -637,6 +637,8 @@ const allConns = () => providers.flatMap(p => p.connections.map(c => ({ ...c, p 
 function fixButtons(c) {
   const p = c.p, b = [];
   if (p.type === "gemini_web") b.push(`<button class="btn sm primary" onclick="geminiCookie('${p.id}','${c.id}')">Dán cookie mới</button>`);
+  if (p.type === "copilot" && /token|refresh|401|403|invalid_grant|đăng nhập|captcha|xác minh/i.test(c.last_error || ""))
+    b.push(`<button class="btn sm primary" onclick="copilotToken('${p.id}','${c.id}')">Dán token mới</button>`);
   if (p.type === "codex" && /token|refresh|đăng nhập|401|invalid_grant|reused|revoked/i.test(c.last_error || ""))
     b.push(`<button class="btn sm primary" onclick="codexLogin('${p.id}')">Đăng nhập lại</button>`);
   b.push(`<button class="btn sm" onclick="testConn('${c.id}')">Gọi thử</button>`);
@@ -657,7 +659,7 @@ const loadOverview = loader("#board", async () => {
   // bước khởi đầu khi chưa có gì
   const c0 = d.counts;
   $("#ovStart").innerHTML = (c0.connections && c0.keys) ? "" : `<div class="alert info" style="margin-bottom:16px">${icon("info")}<div>
-    <b>Bắt đầu:</b> ${c0.connections ? "đã có nguồn AI." : `thêm một nguồn AI ở <a href="#" onclick="openTab('providers');return false">Nguồn AI</a> (dán API key, đăng nhập ChatGPT hoặc dán cookie Gemini).`}
+    <b>Bắt đầu:</b> ${c0.connections ? "đã có nguồn AI." : `thêm một nguồn AI ở <a href="#" onclick="openTab('providers');return false">Nguồn AI</a> (dán API key, đăng nhập ChatGPT, dán cookie Gemini hoặc dán token Copilot).`}
     ${c0.keys ? "" : ` Sau đó <a href="#" onclick="keyForm(null);return false">tạo API key</a> cho bot và gọi model <span class="mono">auto</span>.`}</div></div>`;
 
   // bảng tín hiệu
@@ -730,7 +732,7 @@ function drawChart(st) {
 window.gotoProvider = pid => { openTab("providers"); setTimeout(() => document.getElementById("prov-" + pid)?.scrollIntoView({ block: "start", behavior: "smooth" }), 250); };
 
 // ---------------------------------------------------------------- providers
-const TYPE_LBL = { codex: "Đăng nhập ChatGPT", gemini_web: "Cookie", openai: "API key" };
+const TYPE_LBL = { codex: "Đăng nhập ChatGPT", gemini_web: "Cookie", copilot: "Token Microsoft", openai: "API key" };
 const provIcon = p => `<div class="prov-ic ${p.connections.length ? "on" : ""}">${esc(initials(p.name))}</div>`;
 const typeTags = p => tag("line", TYPE_LBL[p.type] || "API key") + (p.free ? tag("ok", "Miễn phí") : "");
 
@@ -746,6 +748,7 @@ function addButtons(p, primary) {
   const cls = primary ? "btn sm primary" : "btn sm";
   if (p.type === "codex") return `<button class="${cls}" onclick="codexLogin('${p.id}')">${icon("plus")}Đăng nhập ChatGPT</button>`;
   if (p.type === "gemini_web") return `<button class="${cls}" onclick="geminiCookie('${p.id}')">${icon("plus")}Dán cookie</button>`;
+  if (p.type === "copilot") return `<button class="${cls}" onclick="copilotToken('${p.id}')">${icon("plus")}Dán token</button>`;
   return `<button class="${cls}" onclick="addKey('${p.id}')">${icon("plus")}Thêm key</button>`;
 }
 
@@ -754,7 +757,7 @@ function acctMeta(p, c) {
   if (c.meta?.email) bits.push(esc(c.meta.email) + (c.meta.plan ? ` (${esc(c.meta.plan)})` : ""));
   if (c.key_hint) bits.push(`key <span class="mono">${esc(c.key_hint)}</span>`);
   if (c.cookie_fp) bits.push(`cookie <span class="mono">${esc(c.cookie_fp)}</span>` + (c.last_error ? ", ngừng xoay vì phiên lỗi" : c.rotated_at ? `, xoay ${ago(c.rotated_at)}` : ", chưa xoay"));
-  if (c.expires_at && p.type === "codex") bits.push(c.has_refresh ? "tự làm mới token" : `token hết hạn ${when(c.expires_at)}`);
+  if (c.expires_at && (p.type === "codex" || p.type === "copilot")) bits.push(c.has_refresh ? `tự làm mới token (hạn ${when(c.expires_at)})` : `token hết hạn ${when(c.expires_at)}`);
   bits.push(c.last_used_at ? "dùng " + ago(c.last_used_at) : "chưa dùng");
   return bits.join(" · ");
 }
@@ -779,6 +782,7 @@ function acctRow(p, c) {
       <button class="btn sm" onclick="testConn('${c.id}')">Gọi thử</button>
       ${p.type === "codex" ? `<button class="btn sm" onclick="quota('${c.id}')">Hạn mức</button>` : ""}
       ${p.type === "gemini_web" ? `<button class="btn sm" onclick="geminiCookie('${p.id}','${c.id}')">Dán cookie mới</button>` : ""}
+      ${p.type === "copilot" ? `<button class="btn sm" onclick="copilotToken('${p.id}','${c.id}')">Dán token mới</button>` : ""}
       ${p.type === "gemini_web" && (c.history || c.session) ? `<button class="btn sm" onclick="cookieHistory('${p.id}','${c.id}')">Lịch sử cookie</button>` : ""}
       ${c.health === "cooldown" || c.health === "error" ? `<button class="btn sm" onclick="resetConn('${c.id}')">Mở khóa</button>` : ""}
       <button class="btn sm ghost" onclick="toggleConn('${c.id}', ${!c.enabled})">${c.enabled ? "Tắt" : "Bật"}</button>
@@ -787,7 +791,7 @@ function acctRow(p, c) {
 function modelChips(p, limit = 10) {
   const auto = p.kinds?.chat, hasConn = p.connections.some(c => c.enabled);
   const tools = `<button class="chip add" onclick="addModelBox('${p.id}', this)">+ model</button>` +
-    (hasConn && p.type !== "gemini_web" ? `<button class="chip add" title="Lấy danh sách model từ chính nguồn, ưu tiên model miễn phí" onclick="syncModels('${p.id}')">Lấy model</button>` : "");
+    (hasConn && p.type !== "gemini_web" && p.type !== "copilot" ? `<button class="chip add" title="Lấy danh sách model từ chính nguồn, ưu tiên model miễn phí" onclick="syncModels('${p.id}')">Lấy model</button>` : "");
   if (!p.models.length) return `<span class="muted" style="font-size:12.5px;line-height:26px">Chưa có model${p.connections.length ? "" : ", sẽ tự lấy khi thêm key"}</span>` + tools;
   let list = p.models.slice(0, limit);
   if (auto && !list.includes(auto) && p.models.includes(auto)) list = [auto, ...p.models.filter(m => m !== auto).slice(0, limit - 1)];
@@ -936,6 +940,25 @@ window.codexLogin = (pid, method = "device") => {
   });
 };
 
+// ---------------------------------------------------------------- Copilot token
+window.copilotToken = (pid, cid) => {
+  const p = providers.find(x => x.id === pid), c = cid ? p?.connections.find(x => x.id === cid) : null;
+  modal(`${mHead(c ? `Dán token mới cho ${esc(c.label)}` : "Thêm tài khoản Microsoft Copilot", "copilot.com chỉ cấp token chat cho trình duyệt đã đăng nhập, nên đăng nhập một lần trên máy bạn rồi dán token vào đây. Token được mã hóa và tự làm mới ~8 giờ một lần bằng refresh token.")}
+    <ol class="steps">
+      <li>Trên máy có trình duyệt: tải <span class="mono">tools/copilot_login.py</span> từ repo UniRouter, chạy <span class="mono">pip install playwright && playwright install chromium</span> rồi <span class="mono">python copilot_login.py</span>.</li>
+      <li>Đăng nhập Microsoft (hoặc Google) trong cửa sổ hiện ra; script tự đóng và in ra <span class="mono">token.json</span>.</li>
+      <li>Dán toàn bộ JSON đó vào ô dưới. Có thể dán <span class="mono">session/token.json</span> của copilot-server, hoặc chỉ refresh token.</li></ol>
+    <label class="f"><span>token.json</span><textarea id="cpText" style="min-height:110px" placeholder='{"access_token": "…", "refresh_token": "…", "oid": "…"}' spellcheck="false" autocomplete="off"></textarea></label>
+    <label class="f"><span>Tên gợi nhớ (tùy chọn)</span><input type="text" id="cpLabel" value="${esc(c ? c.label : "")}" placeholder="vd: Copilot phụ 1"></label>
+    <div class="foot"><button class="btn" onclick="closeModal()">Hủy</button><button class="btn primary" id="cpSave">Lưu và kiểm tra</button></div>`, m => {
+    const b = m.querySelector("#cpSave");
+    b.onclick = run(() => busy(b, "Đang kiểm tra token…", async () => {
+      const r = await api("/admin/api/copilot/import", { body: { provider_id: pid, connection_id: cid || null, text: $("#cpText").value, label: $("#cpLabel").value } });
+      closeModal(); toast(`Đã lưu tài khoản Copilot${r.email ? " (" + r.email + ")" : ""}`); reload();
+    }));
+  });
+};
+
 // ---------------------------------------------------------------- Gemini Web cookie
 window.geminiCookie = (pid, cid) => {
   const p = providers.find(x => x.id === pid), c = cid ? p?.connections.find(x => x.id === cid) : null;
@@ -1055,7 +1078,11 @@ function providerForm(p) {
     <details style="margin-bottom:14px"><summary>Nâng cao</summary><div style="margin-top:12px">
       <label class="f"><span>Model dùng khi gọi auto</span><select id="pfAuto">${p.models.map(m => `<option ${(o.auto_model || p.models[0]) === m ? "selected" : ""}>${esc(m)}</option>`).join("")}</select></label>
       ${p.type === "gemini_web" ? `<label class="switch"><input type="checkbox" id="pfTemp" ${o.temporary_chats !== false ? "checked" : ""}><span>Chat tạm<small>Không lưu hội thoại vào lịch sử tài khoản Google.</small></span></label>` : ""}
-      ${p.type !== "gemini_web" ? `<div class="form-grid">
+      ${p.type === "copilot" ? `<div class="form-grid">
+        <label class="f"><span>Loại tài khoản</span><select id="pfLicense"><option value="Premium" ${o.license !== "Free" ? "selected" : ""}>Premium (Copilot Pro / Microsoft 365)</option><option value="Free" ${o.license === "Free" ? "selected" : ""}>Free (tài khoản thường)</option></select></label>
+        <label class="f"><span>Số lượt đồng thời mỗi tài khoản</span><input type="number" id="pfConc" min="1" max="4" value="${esc(String(o.max_concurrency || 1))}"><div class="hint">Copilot chịu kém request song song; 1 là an toàn.</div></label></div>
+        <label class="switch"><input type="checkbox" id="pfReason" ${o.include_reasoning !== false ? "checked" : ""}><span>Trả về tóm tắt suy nghĩ<small>Chế độ deep gửi phần suy luận dưới dạng reasoning_content.</small></span></label>` : ""}
+      ${p.type !== "gemini_web" && p.type !== "copilot" ? `<div class="form-grid">
         ${p.type === "openai" ? `<label class="f"><span>Model embedding</span><input type="text" id="pfEmb" value="${esc(o.embedding_model ?? "")}" placeholder="${esc(p.kinds?.embeddings || "tự nhận diện")}"></label>` : "<span></span>"}
         <label class="f"><span>Model tạo ảnh</span><input type="text" id="pfImg" value="${esc(o.image_model ?? "")}" placeholder="${esc(p.kinds?.images || "tự nhận diện")}"></label></div>` : ""}
       ${p.type === "openai" ? `<label class="f"><span>Khi có nhiều key</span><select id="pfStrategy">
@@ -1070,6 +1097,9 @@ function providerForm(p) {
       if ($("#pfStrategy")) opts.account_strategy = $("#pfStrategy").value;
       if ($("#pfAuto")?.value) opts.auto_model = $("#pfAuto").value;
       if ($("#pfTemp")) opts.temporary_chats = $("#pfTemp").checked;
+      if ($("#pfLicense")) opts.license = $("#pfLicense").value;
+      if ($("#pfConc")) opts.max_concurrency = Math.max(1, Math.min(4, +$("#pfConc").value || 1));
+      if ($("#pfReason")) opts.include_reasoning = $("#pfReason").checked;
       for (const [id, k] of [["#pfEmb", "embedding_model"], ["#pfImg", "image_model"]]) {
         const el = $(id); if (!el) continue; if (el.value.trim()) opts[k] = el.value.trim(); else delete opts[k];
       }
@@ -1313,6 +1343,7 @@ function snippets(key) {
     + block("Claude Code", "biến môi trường", `export ANTHROPIC_BASE_URL=${esc(base)}\nexport ANTHROPIC_AUTH_TOKEN=${k}\nexport ANTHROPIC_MODEL=auto`)
     + block("Codex CLI", "~/.codex/config.toml", `model = "auto"\nmodel_provider = "unirouter"\n[model_providers.unirouter]\nname = "UniRouter"\nbase_url = "${esc(base)}/v1"\nenv_key = "UNIROUTER_API_KEY"\nwire_api = "responses"`)
     + block("Gemini web", "chat qua tài khoản Google, có tìm kiếm web", `model = gmw/gemini-flash   # hoặc gmw/gemini-pro, gmw/gemini-thinking\n# không hỗ trợ tool calling: request có tools sẽ tự chuyển sang nguồn khác`)
+    + block("Microsoft Copilot", "chat qua tài khoản Microsoft, có tìm kiếm web và tạo ảnh", `model = cp/copilot-auto   # hoặc cp/copilot-quick, cp/copilot-deep (suy luận, có reasoning_content)\n# hậu tố -low/-high như ChatGPT cũng được: cp/copilot-auto-high; không hỗ trợ tool calling`)
     + block("Kiểm tra nhanh", "curl", `curl ${esc(base)}/v1/chat/completions -H "Authorization: Bearer ${k}" \\\n  -H "Content-Type: application/json" -d '{"model":"auto","messages":[{"role":"user","content":"Xin chào"}]}'`)
     + `<p class="hint">Model <span class="mono">auto</span> tự dùng mọi nguồn đã thêm, gặp lỗi hoặc hết hạn mức thì chuyển sang nguồn kế tiếp. Có thể thay bằng tên combo hoặc <span class="mono">tiền_tố/model</span>.</p>`;
 }

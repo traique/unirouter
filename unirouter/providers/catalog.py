@@ -98,6 +98,16 @@ PRESETS: list[dict[str, Any]] = [
                 "khoản phụ. Cookie được tự xoay để giữ phiên, nhưng thỉnh thoảng vẫn phải dán lại.",
     },
     {
+        "id": "copilot", "signup_url": "https://copilot.com", "alias": "cp", "name": "Microsoft Copilot (tài khoản)",
+        "type": "copilot", "base_url": "https://copilot.com",
+        "models": ["copilot-auto", "copilot-quick", "copilot-deep"],
+        "options": {"license": "Premium", "include_reasoning": True, "max_concurrency": 1},
+        "note": "Đăng nhập bằng tài khoản Microsoft (dán token lấy từ trình duyệt bằng tools/copilot_login.py). "
+                "Dùng giao thức nội bộ của copilot.com, KHÔNG phải API chính thức: có thể hỏng khi Microsoft đổi "
+                "giao thức, có rủi ro khóa tài khoản. Ba model là ba chế độ trả lời (nhanh / tự động / suy luận sâu). "
+                "Có tìm kiếm web, nhận ảnh, tạo ảnh; không hỗ trợ tool calling. Mỗi tài khoản chạy một lượt một lúc.",
+    },
+    {
         "id": "github", "alias": "gh", "name": "GitHub Models", "type": "openai",
         "base_url": "https://models.github.ai/inference", "models": [],
         "options": {"models_url": "https://models.github.ai/catalog/models",

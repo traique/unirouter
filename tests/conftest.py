@@ -40,6 +40,7 @@ def env():
     from tests import mock_upstream
     from unirouter.app import create_app
     from unirouter.providers import codex_auth, gemini_web
+    from unirouter.providers import copilot_protocol as cp
     from unirouter.providers import gemini_web_auth as gwa
 
     up_port = free_port()
@@ -53,6 +54,10 @@ def env():
     gemini_web.BASE = up
     gemini_web.STREAM_PATH = "/gw/stream"
     gemini_web.UPLOAD_URL = up + "/gw/upload"
+    # Trỏ Copilot vào mock (hub WebSocket + token + upload)
+    cp.CHATHUB_URL = f"ws://127.0.0.1:{up_port}/cp/hub/{{oid}}@{{tenant}}"
+    cp.TOKEN_URL = up + "/cp/token"
+    cp.UPLOAD_URL = up + "/cp/upload"
 
     app = create_app()
     st = app.state.app
@@ -73,9 +78,22 @@ def env():
                               "base_url": up + "/gw", "models": ["gemini-web"], "options": {"temporary_chats": True}})
     st.store.add_connection("gemini-web", "gw-1", {"cookies": {"__Secure-1PSID": "GOODPSID", "SID": "x"}, "rotated_at": 0},
                             {"cookie_fp": "GOODPS…"})
+    # access token "cp-old" không phải JWT -> hub từ chối 403 -> provider phải tự làm mới bằng refresh token
+    st.store.add_connection("copilot", "cp-1", {"access_token": "cp-old", "refresh_token": "cp-rt-0",
+                                                "oid": mock_upstream.CP_OID, "anchor": f"Oid:{mock_upstream.CP_OID}@t",
+                                                "expires_at": int(time.time() * 1000) + 8 * 3600_000,
+                                                "refreshed_at": int(time.time() * 1000)},
+                            {"account_id": mock_upstream.CP_OID})
     port = free_port()
     serve(app, port)
     return {"base": f"http://127.0.0.1:{port}", "app": app, "st": st, "mock": mock_upstream, "up": up}
+
+
+def run_in_app(env, coro, timeout: float = 30):
+    """Chạy một coroutine trên event loop của app đang phục vụ (session curl_cffi/httpx gắn với loop đó)."""
+    import asyncio
+
+    return asyncio.run_coroutine_threadsafe(coro, env["app"].state.loop).result(timeout)
 
 
 @pytest.fixture()

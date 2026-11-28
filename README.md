@@ -1,6 +1,6 @@
 # UniRouter
 
-Cổng AI tự host: gom ChatGPT và các nhà cung cấp model (NVIDIA NIM, Groq, OpenRouter, Gemini, Mistral, GitHub Models…) về **một địa chỉ, một API key**. Bot, Claude Code, Codex CLI hay bất kỳ app nào dùng OpenAI SDK đều gọi được, và khi một nguồn lỗi hoặc hết hạn mức thì UniRouter tự chuyển sang nguồn khác.
+Cổng AI tự host: gom ChatGPT, Gemini web, Microsoft Copilot và các nhà cung cấp model (NVIDIA NIM, Groq, OpenRouter, Gemini, Mistral, GitHub Models…) về **một địa chỉ, một API key**. Bot, Claude Code, Codex CLI hay bất kỳ app nào dùng OpenAI SDK đều gọi được, và khi một nguồn lỗi hoặc hết hạn mức thì UniRouter tự chuyển sang nguồn khác.
 
 Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một file SQLite. Chạy thoải mái trên VPS nhỏ hoặc gói hosting miễn phí: khoảng 70–90 MB RAM.
 
@@ -17,9 +17,9 @@ Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một fil
  │ nén output tool dài (RTK) · thống kê · trang quản trị     │
  └───────────────────────────────────────────────────────────┘
                          │
-   ChatGPT (đăng nhập tài khoản) · NVIDIA NIM · Groq · OpenRouter
-   Cerebras · Gemini · Mistral · DeepSeek · GitHub Models · OpenCode Zen
-   và mọi API tương thích OpenAI
+   ChatGPT (đăng nhập tài khoản) · Gemini web (cookie) · Microsoft Copilot (tài khoản)
+   NVIDIA NIM · Groq · OpenRouter · Cerebras · Gemini · Mistral · DeepSeek
+   GitHub Models · OpenCode Zen và mọi API tương thích OpenAI
 ```
 
 ## Tính năng
@@ -29,6 +29,7 @@ Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một fil
 - **Embeddings và tạo ảnh** (`/v1/embeddings`, `/v1/images/generations`) dùng chung cơ chế chọn nguồn và tự chuyển khi lỗi. Ảnh trả về cả `url` lẫn `b64_json`.
 - **ChatGPT bằng tài khoản Plus/Pro:** đăng nhập bằng mã thiết bị, dán link callback (PKCE) hoặc dán `auth.json` của Codex CLI. Token được tự làm mới, mã hóa khi lưu, và được làm mới thưa (7 ngày một lần) khi tài khoản để lâu không dùng.
 - **Gemini web bằng tài khoản Google (cookie):** chat có stream với Flash, Pro, Thinking qua gemini.google.com, có tìm kiếm web sẵn. Cookie được tự xoay khoảng 10 phút một lần (kể cả khi tài khoản đang tạm tắt) và lưu lại để giữ phiên; token trang được cache một giờ nên mỗi request chỉ là một lần gọi; request bị từ chối thì tự xoay cookie, tải lại token và gửi lại một lần. Nhận ảnh đầu vào (data: base64 hoặc URL công khai, tối đa 10 ảnh, mỗi ảnh 20MB): ảnh được upload lên Gemini rồi đính kèm vào câu hỏi; ảnh nào không đọc hoặc upload được thì request tự chuyển sang nguồn khác. Không hỗ trợ tool calling: request có tools tự chuyển sang nguồn khác.
+- **Microsoft Copilot bằng tài khoản Microsoft:** chat có stream qua copilot.com với ba chế độ nhanh / tự động / suy luận sâu (có tóm tắt suy nghĩ), tìm kiếm web sẵn, nhận ảnh đầu vào (tối đa 4 ảnh) và tạo ảnh. Đăng nhập một lần trên máy bạn bằng `tools/copilot_login.py` rồi dán token; UniRouter tự làm mới token bằng refresh token (~8 giờ một lần), mã hóa khi lưu. Mỗi tài khoản chạy một lượt một lúc, request đến sau xếp hàng. Không hỗ trợ tool calling: request có tools tự chuyển sang nguồn khác.
 - **Combo (alias):** đặt một tên model ảo (vd `gpt-4o`) trỏ tới nhiều model thật, với bốn chiến lược: ưu tiên, xoay vòng, nhanh nhất, ngẫu nhiên.
 - **Chịu lỗi tốt:** nhiều key cho mỗi provider, tạm khóa key bị 429/hết hạn mức đến lúc reset, circuit breaker cho nguồn lỗi liên tiếp, chỉ đổi nguồn khi chưa gửi chữ nào cho client.
 - **Bảo mật:** API key riêng cho từng bot (giới hạn model, chọn nguồn trả lời và thứ tự ưu tiên, giới hạn request/phút), token và key provider mã hóa bằng `SECRET_KEY`, trang quản trị chống dò mật khẩu và CSRF.
@@ -52,12 +53,14 @@ App tự đọc file `.env` trong thư mục chạy. Tạo `SECRET_KEY` bằng:
 python -c "import secrets; print(secrets.token_urlsafe(48))"
 ```
 
-Hoặc dùng Docker:
+Hoặc dùng Docker (image chạy bằng user thường, có healthcheck):
 
 ```bash
 docker build -t unirouter .
 docker run -d -p 20128:20128 -v $PWD/data:/app/data \
   -e ADMIN_PASSWORD=... -e SECRET_KEY=... unirouter
+# hoặc: đặt ADMIN_PASSWORD, SECRET_KEY trong .env rồi
+docker compose up -d
 ```
 
 ### Biến môi trường
@@ -74,6 +77,8 @@ docker run -d -p 20128:20128 -v $PWD/data:/app/data \
 | `COOKIE_SECURE` | `auto` / `true` / `false`: cookie admin chỉ gửi qua HTTPS. |
 | `REQUEST_TIMEOUT` | Thời gian chờ upstream tối đa (giây), mặc định 300. |
 | `GEMINI_WEB_PROXY` | Tùy chọn: proxy riêng cho Gemini web (vd `http://user:pass@host:port`), dùng khi IP máy chủ bị Google bắt xác minh. |
+| `COPILOT_PROXY` | Tùy chọn: proxy riêng cho Microsoft Copilot (copilot.com, substrate.office.com, login.microsoftonline.com). |
+| `MAX_BODY_MB` | Kích thước body request tối đa, mặc định 20 MB. |
 
 ## Triển khai trên hosting kiểu panel (Botkeep, Pterodactyl…)
 
@@ -89,8 +94,9 @@ docker run -d -p 20128:20128 -v $PWD/data:/app/data \
 1. **Nguồn AI:** chọn một nguồn trong mục *Thêm nguồn*, bấm **Lấy key** để đăng ký (đa số miễn phí), dán key vào. Với mọi provider, app tự lấy danh sách model từ chính provider và gọi thử: provider có đánh dấu model miễn phí (đuôi `:free`/`-free` hoặc giá 0, như OpenRouter, OpenCode Zen) thì chỉ thêm các model đó; provider không đánh dấu (Groq, Gemini, NVIDIA, DeepSeek, GitHub Models, provider tùy chỉnh…) thì thêm tất cả. Bấm **Lấy model** trong thẻ nguồn để lấy lại bất cứ lúc nào (với ChatGPT là danh sách model tài khoản được dùng); nếu còn model trả phí chưa thêm, app sẽ hỏi. Có thể dán nhiều key, mỗi dòng một key, để xoay vòng.
 2. **ChatGPT:** bấm **Đăng nhập ChatGPT** và chọn một trong ba cách: **Mã thiết bị** (mở link, nhập mã), **Dán callback** (đăng nhập, rồi dán địa chỉ `localhost:1455/...` mà trình duyệt chuyển tới), hoặc **auth.json** (chạy `codex login` trên máy bạn rồi dán `~/.codex/auth.json`).
 3. **Gemini web:** bấm **Dán cookie** ở nguồn *Gemini Web (cookie)*. Đăng nhập gemini.google.com trong cửa sổ ẩn danh, xuất cookie (cần tối thiểu `__Secure-1PSID` và `__Secure-1PSIDTS`), dán vào rồi đóng cửa sổ, **không bấm Đăng xuất**. Gọi bằng `gmw/gemini-flash`, `gmw/gemini-pro`, `gmw/gemini-thinking`, `gmw/gemini-auto` hoặc `gmw/gemini-flash-lite`.
-4. **API key:** tạo một key `sk-uni-…` cho mỗi bot hoặc công cụ. Ở mục **Nguồn trả lời** có thể chọn một nguồn để key luôn trả lời bằng nguồn đó, hoặc chọn nhiều nguồn và xếp thứ tự ưu tiên bằng ↑ ↓: *Chỉ dùng các nguồn đã chọn* (gọi model của nguồn khác bị từ chối 403) hoặc *Ưu tiên các nguồn đã chọn* (lỗi thì vẫn chuyển sang nguồn khác).
-5. Gọi model `auto`. Phần **Cài đặt → Kết nối client** có sẵn cấu hình mẫu để copy.
+4. **Microsoft Copilot:** bấm **Dán token** ở nguồn *Microsoft Copilot (tài khoản)*. Trên máy có trình duyệt, chạy `pip install playwright && playwright install chromium`, rồi `python tools/copilot_login.py`: một cửa sổ copilot.com mở ra, đăng nhập Microsoft hoặc Google, script tự đóng và in ra `token.json`. Dán JSON đó vào. Cũng nhận `session/token.json` của [copilot-server](https://github.com/1823616178/copilot-server) hoặc chỉ refresh token. Gọi bằng `cp/copilot-auto`, `cp/copilot-quick`, `cp/copilot-deep` (hậu tố `-low`/`-high` như ChatGPT cũng được).
+5. **API key:** tạo một key `sk-uni-…` cho mỗi bot hoặc công cụ. Ở mục **Nguồn trả lời** có thể chọn một nguồn để key luôn trả lời bằng nguồn đó, hoặc chọn nhiều nguồn và xếp thứ tự ưu tiên bằng ↑ ↓: *Chỉ dùng các nguồn đã chọn* (gọi model của nguồn khác bị từ chối 403) hoặc *Ưu tiên các nguồn đã chọn* (lỗi thì vẫn chuyển sang nguồn khác).
+6. Gọi model `auto`. Phần **Cài đặt → Kết nối client** có sẵn cấu hình mẫu để copy.
 
 Bấm vào một chip model trong thẻ provider để chọn nhanh: đặt làm model cho `auto`, gọi thử, copy tên hoặc bỏ khỏi danh sách. Chip có nhãn `auto` là model provider đó đang dùng khi gọi `auto`. Mọi provider đều có nút **+ model** để gõ tay tên model (cách nhau bằng dấu phẩy) khi app không tự lấy được, kể cả provider chưa có key; provider đã có key còn có **Lấy model** để lấy lại danh sách từ provider bất cứ lúc nào.
 
@@ -120,7 +126,7 @@ curl https://ai.example.com/v1/chat/completions \
 | tên combo | `gpt-4o`, `fast` | Danh sách model bạn tự định nghĩa |
 | tên model trần | `deepseek-chat` | Provider nào có model đó |
 
-Với ChatGPT, thêm hậu tố `-low`, `-medium`, `-high`, `-xhigh` để chọn mức suy luận, ví dụ `cx/gpt-5.6-sol-high`. Client gửi tên model không tồn tại (vd `gpt-4o`, `claude-…`) sẽ tự chạy qua model mặc định, trừ khi bạn tắt trong Cài đặt.
+Với ChatGPT, thêm hậu tố `-low`, `-medium`, `-high`, `-xhigh` để chọn mức suy luận, ví dụ `cx/gpt-5.6-sol-high`. Với Copilot, `cp/copilot-quick` / `cp/copilot-auto` / `cp/copilot-deep` là ba chế độ trả lời; `cp/copilot-auto` còn nhận `reasoning_effort` trong body (`none`/`minimal` → nhanh, `high` → suy luận sâu). Client gửi tên model không tồn tại (vd `gpt-4o`, `claude-…`) sẽ tự chạy qua model mặc định, trừ khi bạn tắt trong Cài đặt.
 
 ### Embeddings
 
@@ -140,6 +146,7 @@ curl https://ai.example.com/v1/images/generations -H "Authorization: Bearer sk-u
 
 - Provider có endpoint `/images/generations` tương thích OpenAI: đặt **Model tạo ảnh** khi sửa provider, hoặc app tự nhận diện từ tên model (flux, imagen, gpt-image…).
 - ChatGPT (thử nghiệm): tạo ảnh bằng công cụ tạo ảnh của tài khoản ChatGPT, gọi qua `cx/gpt-image` hoặc để `auto` dùng khi không còn nguồn nào khác.
+- Microsoft Copilot (thử nghiệm): hỏi Copilot vẽ rồi tải ảnh về, gọi qua `cp/copilot-auto`.
 - Kết quả có `data[].url` (link tạm, tự xóa sau 24 giờ) và `data[].b64_json`. Gửi `"response_format":"b64_json"` nếu chỉ cần base64.
 
 ### Endpoint
@@ -151,6 +158,7 @@ curl https://ai.example.com/v1/images/generations -H "Authorization: Bearer sk-u
 | `POST /v1/messages`, `/v1/messages/count_tokens` | Anthropic Messages |
 | `POST /v1/embeddings` | Embeddings |
 | `POST /v1/images/generations` | Tạo ảnh |
+| `GET /admin/api/*` | API trang quản trị (cần đăng nhập) |
 | `GET /v1/models` | Danh sách model, combo và `auto` |
 | `GET /health` | Kiểm tra trạng thái |
 
@@ -179,6 +187,19 @@ Provider ChatGPT dùng endpoint nội bộ mà Codex CLI dùng, **không phải 
 - Dùng tài khoản qua máy chủ trung gian, chia sẻ cho nhiều người hoặc gọi với tần suất cao có thể vi phạm điều khoản và khiến tài khoản bị khóa.
 - Nên luôn có thêm ít nhất một provider dùng API key thật để `auto` có chỗ chuyển sang.
 
+## Lưu ý về Microsoft Copilot
+
+Provider Copilot dùng giao thức nội bộ của copilot.com (WebSocket SignalR tới `substrate.office.com`), **không phải API chính thức**:
+
+- Có thể hỏng khi Microsoft đổi giao thức. Mọi hằng số nằm trong `unirouter/providers/copilot_protocol.py`; bắt lại bằng DevTools → Network → WS trên copilot.com.
+- Đăng nhập lần đầu phải qua trình duyệt trên máy bạn (`tools/copilot_login.py`, cần Playwright; không cần trên máy chủ). Sau đó token tự làm mới bằng HTTP. Refresh token hết hạn hoặc bị thu hồi thì trang quản trị báo đỏ và có nút **Dán token mới**.
+- Một tài khoản không chịu được request song song: UniRouter chạy từng lượt một cho mỗi tài khoản (chỉnh *Số lượt đồng thời* khi sửa provider). Khoảng 12-15 request/phút là bắt đầu bị Copilot trả 502; nên đặt giới hạn request/phút cho API key. Tài khoản miễn phí có hạn mức theo ngày.
+- Copilot yêu cầu xác minh người (captcha) thì tài khoản bị tạm khóa 1 giờ: mở copilot.com trong trình duyệt đã đăng nhập, vượt kiểm tra rồi bấm **Mở khóa**.
+- Không hỗ trợ tool calling và embeddings. Tài khoản Copilot Pro / Microsoft 365: để *Loại tài khoản* là Premium; tài khoản thường chọn Free.
+- Dùng tài khoản qua máy chủ trung gian có thể vi phạm điều khoản của Microsoft. Nên dùng tài khoản phụ.
+
+Phần giao thức và cách đăng nhập chuyển thể từ [Windows-Copilot-API](https://github.com/sums001/Windows-Copilot-API) (MIT) qua bản fork [copilot-server](https://github.com/1823616178/copilot-server).
+
 ## Lưu ý về Gemini web
 
 Provider Gemini Web dùng endpoint nội bộ của gemini.google.com, **không phải API chính thức**:
@@ -196,18 +217,20 @@ Provider Gemini Web dùng endpoint nội bộ của gemini.google.com, **không 
 ## Phát triển
 
 ```bash
-pip install pytest openai anthropic
+pip install -r requirements.txt -r requirements-dev.txt
+ruff check .
 python -m pytest tests -q
 ```
 
-Bộ test chạy với upstream giả lập và SDK `openai`/`anthropic` thật.
+Bộ test chạy với upstream giả lập (kể cả WebSocket hub giả của Copilot) và SDK `openai`/`anthropic` thật. CI trên GitHub Actions chạy ruff và test với Python 3.11, 3.12, 3.13.
 
 ```
 unirouter/
   api.py           endpoint /v1
   router.py        chọn nguồn, combo, tự chuyển khi lỗi
   health.py        tạm khóa key, circuit breaker, giới hạn request
-  providers/       ChatGPT (Codex) và API tương thích OpenAI, danh mục provider
+  providers/       ChatGPT (Codex), Gemini Web, Microsoft Copilot, API tương thích OpenAI, danh mục provider
+  media.py         giải mã / tải ảnh đầu vào (chống SSRF), cache upload
   formats/         chuyển đổi Chat ↔ Responses ↔ Anthropic
   rtk.py           nén output tool
   images.py        lưu tạm ảnh đã tạo

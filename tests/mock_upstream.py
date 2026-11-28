@@ -307,3 +307,118 @@ async def token(request: Request):
     if form.get("refresh_token") == "dead":
         return JSONResponse({"error": "invalid_grant", "error_description": "refresh token reused"}, 400)
     return {"access_token": access_token(), "refresh_token": "rt-new", "id_token": access_token(), "expires_in": 3600}
+
+
+# ---------------------------------------------------------------- Copilot mock (token + upload + WebSocket hub)
+from fastapi import WebSocket  # noqa: E402
+
+cp_state = {"active": 0, "max_active": 0, "refreshes": 0, "frames": []}
+CP_OID = "11111111-1111-4111-8111-111111111111"
+
+
+def cp_access_token(exp_in: int = 8 * 3600) -> str:
+    return jwt({"exp": int(time.time()) + exp_in, "oid": CP_OID, "preferred_username": "cp@example.com",
+                "scp": "sydney"})
+
+
+@app.post("/cp/token")
+async def cp_token(request: Request):
+    form = await request.form()
+    cp_state["refreshes"] += 1
+    if form.get("grant_type") != "refresh_token" or form.get("refresh_token") in ("cp-dead", None):
+        return JSONResponse({"error": "invalid_grant", "error_description": "AADSTS70000: refresh token expired"}, 400)
+    if form.get("refresh_token") == "cp-flaky":
+        return JSONResponse({"error": "temporarily_unavailable"}, 503)
+    info = base64.urlsafe_b64encode(json.dumps({"uid": CP_OID, "utid": "9188040d"}).encode()).decode().rstrip("=")
+    return {"token_type": "Bearer", "expires_in": 8 * 3600, "access_token": cp_access_token(),
+            "refresh_token": "cp-rt-" + str(cp_state["refreshes"]), "client_info": info}
+
+
+@app.post("/cp/upload")
+async def cp_upload(request: Request):
+    calls["cp-upload"] = calls.get("cp-upload", 0) + 1
+    if not request.headers.get("authorization", "").startswith("Bearer ey"):
+        return JSONResponse({"result": {"value": "Unauthorized"}}, 401)
+    body = await request.body()
+    if b'name="FileBase64"' not in body or b"data:image/" not in body:
+        return JSONResponse({"result": {"value": "InvalidRequest", "message": "no image"}}, 400)
+    return {"docId": f"doc-{calls['cp-upload']}", "result": {"value": "Success"}}
+
+
+def _cp_rec(d: dict) -> str:
+    return json.dumps(d) + "\x1e"
+
+
+@app.websocket("/cp/hub/{who}")
+async def cp_hub(ws: WebSocket, who: str):
+    token = ws.query_params.get("access_token") or ""
+    last_body["cp-query"] = dict(ws.query_params)
+    if not token.startswith("ey"):
+        await ws.close(code=1008)  # trước accept -> client nhận 403 khi upgrade
+        return
+    await ws.accept()
+    calls["cp-hub"] = calls.get("cp-hub", 0) + 1
+    cp_state["active"] += 1
+    cp_state["max_active"] = max(cp_state["max_active"], cp_state["active"])
+    try:
+        buf = ""
+        frame = None
+        while frame is None:
+            buf += await ws.receive_text()
+            parts = buf.split("\x1e")
+            buf = parts.pop()
+            for part in parts:
+                if not part:
+                    continue
+                rec = json.loads(part)
+                if "protocol" in rec:
+                    await ws.send_text(_cp_rec({}))
+                elif rec.get("type") == 4:
+                    frame = rec
+        arg = frame["arguments"][0]
+        text = arg["message"]["text"]
+        last_body["cp-frame"] = frame
+        cp_state["frames"].append(frame)
+        conv = {"conversationId": "conv-" + str(calls["cp-hub"]), "requestId": arg["requestId"]}
+        if "FAILTURN" in text:
+            await ws.send_text(_cp_rec({"type": 2, "invocationId": "0", "item": {
+                **conv, "result": {"value": "InvalidRequest", "message": "Bad request from mock"}}}))
+            await ws.send_text(_cp_rec({"type": 3, "invocationId": "0"}))
+            return
+        if "CAPTCHA" in text:
+            await ws.send_text(_cp_rec({"type": 2, "invocationId": "0", "item": {
+                **conv, "result": {"value": "Challenge", "message": "Cloudflare turnstile challenge required"}}}))
+            await ws.send_text(_cp_rec({"type": 3, "invocationId": "0"}))
+            return
+        if "SLOWCP" in text:
+            await asyncio.sleep(0.8)
+        await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "messages": [
+            {"author": "bot", "text": "Sorting it out…", "messageType": "Progress", "contentOrigin": "EarlyProgress"}]}]}))
+        if arg["tone"] == "Reasoning":
+            await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "messages": [
+                {"author": "bot", "text": "Thinking about it", "messageType": "Progress",
+                 "contentOrigin": "ChainOfThoughtSummary", "messageId": "cot-1"}]}]}))
+            await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "messages": [
+                {"author": "bot", "text": "Thinking about it carefully", "messageType": "Progress",
+                 "contentOrigin": "ChainOfThoughtSummary", "messageId": "cot-1"}]}]}))
+        reply = "Xin chào từ Copilot."
+        if "IMAGEGEN" in text:
+            reply = "Here is your image."
+            data_url = "data:image/png;base64," + PNG_B64
+            await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "messages": [
+                {"author": "bot", "text": reply, "messageType": "Chat", "contentType": "GraphicArt",
+                 "contentGenerationProgressList": [{"contentType": "image", "status": 2, "captions": ["a cat"],
+                                                    "ImageReferenceUrls": []}],
+                 "adaptiveCards": [{"body": [{"type": "ImageSet", "images": [{"url": data_url}]}]}]}]}]}))
+        else:
+            await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "messages": [
+                {"author": "bot", "text": reply[:4], "messageType": "Chat"}]}]}))
+            await ws.send_text(_cp_rec({"type": 1, "target": "update", "arguments": [{**conv, "writeAtCursor": reply[4:12]}]}))
+        await ws.send_text(_cp_rec({"type": 2, "invocationId": "0", "item": {**conv, "result": {"value": "Success"}, "messages": [
+            {"author": "bot", "text": reply, "messageType": "Chat"}]}}) + _cp_rec({"type": 3, "invocationId": "0"}))
+    finally:
+        cp_state["active"] -= 1
+        try:
+            await ws.close()
+        except Exception:  # noqa: BLE001
+            pass

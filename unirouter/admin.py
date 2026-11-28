@@ -18,7 +18,7 @@ from itsdangerous import BadSignature, URLSafeTimedSerializer
 from . import config
 from .db import now_ms
 from .formats.chat import ChatWriter
-from .providers import codex_auth, gemini_web_auth
+from .providers import codex_auth, copilot_auth, gemini_web_auth
 from .providers.base import CallContext, ProviderError, Target
 from .router import GatewayError
 
@@ -146,6 +146,7 @@ def connection_view(st, c: dict[str, Any]) -> dict[str, Any]:
     if "access_token" in secret or "refresh_token" in secret:
         view["expires_at"] = secret.get("expires_at")
         view["has_refresh"] = bool(secret.get("refresh_token"))
+        view["refreshed_at"] = secret.get("refreshed_at")
     if "cookies" in secret:
         view["cookie_fp"] = (c.get("meta") or {}).get("cookie_fp") or "set"
         view["rotated_at"] = secret.get("rotated_at")
@@ -365,6 +366,8 @@ async def add_connection(pid: str, request: Request):
         raise HTTPException(400, "ChatGPT dùng đăng nhập thiết bị hoặc nhập auth.json")
     if p["type"] == "gemini_web":
         raise HTTPException(400, "Gemini Web dùng nút \"Dán cookie\"")
+    if p["type"] == "copilot":
+        raise HTTPException(400, "Copilot dùng nút \"Dán token\"")
     keys = [k.strip() for k in str(data.get("api_key") or "").replace(",", "\n").split("\n") if k.strip()]
     if not keys:
         raise HTTPException(400, "Nhập ít nhất 1 API key (mỗi dòng 1 key để thêm nhiều)")
@@ -411,7 +414,7 @@ async def delete_connection(cid: str, request: Request):
     require_admin(request)
     st = S(request)
     st.store.delete_connection(cid)
-    st.health.reset(cid)
+    st.forget_connection(cid)
     return {"ok": True}
 
 
@@ -683,6 +686,44 @@ async def gemini_web_cookie(request: Request):
         st.store.set_connection_error(cid, f"[{e.status}] {e.message}"[:300])
         return {"ok": False, "connection_id": cid, "status": e.status, "error": e.message}
     return {"ok": True, "connection_id": cid}
+
+
+# ------------------------------------------------------------------ copilot token
+@router.post("/admin/api/copilot/import")
+async def copilot_import(request: Request):
+    """Dán token.json (từ tools/copilot_login.py hoặc copilot-server) -> tạo/cập nhật tài khoản Copilot."""
+    require_admin(request)
+    st = S(request)
+    data = await request.json()
+    pid = str(data.get("provider_id") or "copilot")
+    provider = st.store.providers.get(pid)
+    if not provider or provider["type"] != "copilot":
+        raise HTTPException(400, "Provider không phải Copilot")
+    try:
+        secret = copilot_auth.parse_import(str(data.get("text") or ""))
+    except ValueError as e:
+        raise HTTPException(400, f"Không đọc được dữ liệu: {e}") from e
+    if not secret.get("access_token") or not secret.get("oid") or \
+            int(secret.get("expires_at") or 0) - now_ms() < copilot_auth.REFRESH_LEAD_MS:
+        # Access token thiếu/sắp hết hạn, hoặc chưa biết oid: đổi refresh token lấy bộ token mới ngay.
+        try:
+            secret = await copilot_auth.refresh_tokens(secret)
+        except ProviderError as e:
+            raise HTTPException(502, e.message) from e
+    meta = copilot_auth.account_info(secret)
+    target_id = str(data.get("connection_id") or "")
+    label = str(data.get("label") or "").strip()
+    for c in st.store.provider_connections(pid):
+        if c["id"] == target_id or (not target_id and c["meta"].get("account_id") == meta.get("account_id")):
+            if label:
+                st.store.update_connection(c["id"], {"label": label[:100]})
+            st.store.update_connection_secret(c["id"], secret, {**c["meta"], **meta})
+            st.store.update_connection(c["id"], {"enabled": True})
+            st.health.reset(c["id"])
+            return {"ok": True, "connection_id": c["id"], "email": meta.get("email")}
+    name = label or meta.get("email") or f"Copilot {time.strftime('%d/%m %H:%M')}"
+    cid = st.store.add_connection(pid, name, secret, meta)["id"]
+    return {"ok": True, "connection_id": cid, "email": meta.get("email")}
 
 
 # ------------------------------------------------------------------ combos

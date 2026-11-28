@@ -7,7 +7,7 @@ import os
 import secrets
 from pathlib import Path
 
-VERSION = "1.5.3"
+VERSION = "1.6.0"
 
 
 def load_dotenv(*paths: Path) -> list[str]:
@@ -65,6 +65,8 @@ PUBLIC_URL = _env("PUBLIC_URL").rstrip("/")
 
 # Proxy riêng cho Gemini Web (một số IP datacenter bị Google bắt xác minh; để trống = đi thẳng).
 GEMINI_WEB_PROXY = _env("GEMINI_WEB_PROXY")
+# Proxy riêng cho Microsoft Copilot (copilot.com / substrate.office.com / login.microsoftonline.com).
+COPILOT_PROXY = _env("COPILOT_PROXY")
 
 # Kích thước body request tối đa (MB). Ảnh base64 trong hội thoại dài có thể tới vài MB; 20 MB là đủ rộng.
 MAX_BODY_MB = float(_env("MAX_BODY_MB", "20"))

@@ -60,6 +60,9 @@ async def _drain():
 def create_app(state: AppState | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
+        import asyncio
+
+        app.state.loop = asyncio.get_running_loop()
         app.state.app.usage.start()
         app.state.app.keepalive.start()
         yield

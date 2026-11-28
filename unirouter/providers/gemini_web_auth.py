@@ -151,6 +151,11 @@ async def close() -> None:
         _session = None
 
 
+def forget(cid: str) -> None:
+    _locks.pop(cid, None)
+    _pages.pop(cid, None)
+
+
 # ------------------------------------------------------------------ cookie parse
 def parse_cookie_text(text: str) -> dict[str, Any]:
     """Nhận cookie dạng 1 dòng (SID=..; __Secure-1PSID=..), JSON, hoặc Netscape.

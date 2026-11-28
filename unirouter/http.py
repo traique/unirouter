@@ -1,11 +1,21 @@
-"""HTTP client dùng chung (giữ kết nối để giảm độ trễ, tiết kiệm RAM)."""
+"""HTTP client dùng chung (giữ kết nối để giảm độ trễ, tiết kiệm RAM).
+
+- `client()`: httpx cho provider tương thích OpenAI và tải ảnh.
+- `curl_session()`: curl_cffi giả lập fingerprint Chrome cho các provider "web" (ChatGPT, Gemini Web, Copilot).
+"""
 from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from . import config
 
+if TYPE_CHECKING:
+    from curl_cffi.requests import AsyncSession
+
 _client: httpx.AsyncClient | None = None
+_curl: AsyncSession | None = None
 
 
 def client() -> httpx.AsyncClient:
@@ -20,11 +30,30 @@ def client() -> httpx.AsyncClient:
     return _client
 
 
+def curl_session() -> AsyncSession:
+    """Một phiên curl_cffi dùng chung. Provider nào cần cookie riêng theo tài khoản thì gửi cookie tường minh
+    và truyền discard_cookies=True để jar của phiên không lẫn tài khoản."""
+    global _curl
+    if _curl is None:
+        from curl_cffi.requests import AsyncSession
+
+        _curl = AsyncSession(impersonate="chrome", timeout=config.REQUEST_TIMEOUT)
+    return _curl
+
+
+def hv(url: str) -> dict[str, Any]:
+    """HTTP thường (chỉ khi test local với mock) cần ép HTTP/1.1; https để curl tự chọn."""
+    return {"http_version": "v1"} if url.startswith(("http://", "ws://")) else {}
+
+
 async def close() -> None:
-    global _client
+    global _client, _curl
     if _client is not None:
         await _client.aclose()
         _client = None
+    if _curl is not None:
+        await _curl.close()
+        _curl = None
 
 
 def error_message(raw: bytes | str, status: int) -> str:
