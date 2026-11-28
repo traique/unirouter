@@ -380,6 +380,13 @@ async def cp_hub(ws: WebSocket, who: str):
         last_body["cp-frame"] = frame
         cp_state["frames"].append(frame)
         conv = {"conversationId": "conv-" + str(calls["cp-hub"]), "requestId": arg["requestId"]}
+        if "AUTHFAIL" in text and not cp_state.get("authfail_done"):
+            # lần đầu: hub nhận kết nối nhưng kết quả lượt chat báo token không hợp lệ (trước khi có chữ nào)
+            cp_state["authfail_done"] = True
+            await ws.send_text(_cp_rec({"type": 2, "invocationId": "0", "item": {
+                **conv, "result": {"value": "Unauthorized", "message": "Unauthorized: invalid token"}}}))
+            await ws.send_text(_cp_rec({"type": 3, "invocationId": "0"}))
+            return
         if "FAILTURN" in text:
             await ws.send_text(_cp_rec({"type": 2, "invocationId": "0", "item": {
                 **conv, "result": {"value": "InvalidRequest", "message": "Bad request from mock"}}}))

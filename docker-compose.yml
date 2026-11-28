@@ -12,7 +12,7 @@ services:
       PUBLIC_URL: "${PUBLIC_URL:-}"
       GEMINI_WEB_PROXY: "${GEMINI_WEB_PROXY:-}"
       COPILOT_PROXY: "${COPILOT_PROXY:-}"
-      MAX_BODY_MB: "${MAX_BODY_MB:-20}"
+      MAX_BODY_MB: "${MAX_BODY_MB:-30}"
     volumes:
       - ./data:/app/data
     restart: unless-stopped

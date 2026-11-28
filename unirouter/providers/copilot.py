@@ -94,15 +94,27 @@ def _auth_error(exc: BaseException) -> bool:
     return "401" in s or "403" in s
 
 
+_CAPTCHA = ("challenge", "captcha", "turnstile")
+_THROTTLE = ("throttl", "rate limit", "ratelimit", "rate_limit", "too many requests", "quota", "usage limit")
+_TOO_LONG = ("token limit", "too many tokens", "too long", "maximum length", "context length", "exceeds the limit",
+             "message is too large")
+_AUTH = ("unauthorized", "authentication", "autherror", "invalid token", "invalid_token", "token expired",
+         "expired token", "token is expired", "token is invalid", "forbidden")
+
+
 def classify_turn_error(message: str) -> ProviderError:
+    """Lỗi trong kết quả lượt chat -> phạm vi xử lý. Thứ tự quan trọng: "token limit" là prompt quá dài, không phải
+    lỗi đăng nhập; chỉ cụm từ rõ nghĩa mới được coi là lỗi xác thực hay giới hạn tài khoản."""
     low = message.lower()
-    if any(w in low for w in ("challenge", "captcha", "turnstile")):
+    if any(w in low for w in _CAPTCHA):
         return ProviderError(503, "Copilot yêu cầu xác minh người (captcha). Mở copilot.com trong trình duyệt đã đăng "
                                   "nhập, vượt kiểm tra rồi thử lại.", "account", 3600)
-    if any(w in low for w in ("unauthorized", "token", "authentication", "autherror")):
-        return ProviderError(401, f"Copilot từ chối token: {message}", "account", 300)
-    if any(w in low for w in ("throttl", "rate", "too many", "limit", "quota")):
+    if any(w in low for w in _TOO_LONG):
+        return ProviderError(413, f"Copilot từ chối vì nội dung quá dài: {message}", "target")
+    if any(w in low for w in _THROTTLE):
         return ProviderError(429, f"Copilot giới hạn tài khoản: {message}", "account", 600)
+    if any(w in low for w in _AUTH):
+        return ProviderError(401, f"Copilot từ chối token: {message}", "account", 300)
     return ProviderError(502, f"Copilot trả về lỗi: {message}", "target")
 
 
@@ -184,8 +196,8 @@ class CopilotProvider(Provider):
         }
         url = cp.UPLOAD_URL
         try:
-            resp = await http.curl_session().post(url, data=body, headers=headers, timeout=120,
-                                                  **self._kw(**http.hv(url)))
+            resp = await http.curl_session(stateless=True).post(url, data=body, headers=headers, timeout=120,
+                                                                **self._kw(**http.hv(url)))
         except Exception as e:  # noqa: BLE001
             raise ProviderError(502, f"Lỗi mạng khi upload ảnh lên Copilot: {e}", "target") from e
         if resp.status_code in (401, 403):
@@ -231,14 +243,15 @@ class CopilotProvider(Provider):
 
             parser = cp.TurnParser()
             text_out = ""
+            produced = False
             deadline = time.monotonic() + config.REQUEST_TIMEOUT
             for attempt in range(2):
                 request_id = str(uuid.uuid4())
                 session_id = str(uuid.uuid4())
                 url = hub_url(secret, license_type, request_id, session_id, conversation_id)
                 try:
-                    ws = await http.curl_session().ws_connect(url, headers={"Origin": cp.ORIGIN}, timeout=30,
-                                                              **self._kw(**http.hv(url)))
+                    ws = await http.curl_session(stateless=True).ws_connect(url, headers={"Origin": cp.ORIGIN}, timeout=30,
+                                                                            **self._kw(**http.hv(url)))
                 except Exception as e:  # noqa: BLE001 - CurlError
                     if _auth_error(e):
                         if attempt == 0:
@@ -246,7 +259,7 @@ class CopilotProvider(Provider):
                             continue
                         raise ProviderError(401, f"Copilot từ chối token: {e}", "account", 300) from e
                     raise ProviderError(502, f"Không kết nối được chat hub của Copilot: {e}", "target") from e
-                produced = False
+                retry = False  # hub báo token bị từ chối trước khi có chữ nào: làm mới token, mở socket mới
                 try:
                     await ws.send(cp.HANDSHAKE, CurlWsFlag.TEXT)
                     await ws.send(cp.PING, CurlWsFlag.TEXT)
@@ -289,20 +302,21 @@ class CopilotProvider(Provider):
                             if parser.error:
                                 err = classify_turn_error(str(parser.error))
                                 if err.status == 401 and not produced and attempt == 0:
-                                    secret = await ca.ensure_access_token(self.store, connection, force=True)
-                                    parser = cp.TurnParser()
+                                    retry = True
                                     break
                                 raise err
                             if parser.done:
                                 break
-                        if parser.error and not parser.done:
-                            break  # thử lại với token mới
+                        if retry:
+                            break
                 finally:
                     try:
                         await ws.close()
                     except Exception:  # noqa: BLE001
                         pass
-                if parser.error and not parser.done:
+                if retry:
+                    secret = await ca.ensure_access_token(self.store, connection, force=True)
+                    parser = cp.TurnParser()
                     continue
                 if not parser.done:
                     raise ProviderError(502, "Copilot đóng kết nối trước khi trả lời xong" if not produced

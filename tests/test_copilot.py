@@ -28,6 +28,17 @@ def test_copilot_chat_refreshes_rejected_token(env):
     assert st.store.connections[cid]["meta"].get("email") == "cp@example.com"
 
 
+def test_copilot_retries_when_turn_reports_unauthorized(env):
+    """Hub báo token không hợp lệ trong kết quả lượt chat (chưa có chữ): làm mới token, mở socket mới, trả lời đúng."""
+    mock = env["mock"]
+    mock.cp_state["authfail_done"] = False
+    refreshes, hubs = mock.cp_state["refreshes"], mock.calls.get("cp-hub", 0)
+    r = oa(env, 0).chat.completions.create(model="cp/copilot-auto", messages=[{"role": "user", "content": "AUTHFAIL"}])
+    assert r.choices[0].message.content == "Xin chào từ Copilot."
+    assert mock.cp_state["refreshes"] == refreshes + 1
+    assert mock.calls["cp-hub"] == hubs + 2
+
+
 def test_copilot_stream_and_tone(env):
     chunks = list(oa(env).chat.completions.create(model="cp/copilot-quick", stream=True,
                                                   messages=[{"role": "user", "content": "chào"}]))
@@ -164,14 +175,14 @@ def test_copilot_import_token_json(env, admin):
     mock = env["mock"]
     tok = {"access_token": mock.cp_access_token(), "refresh_token": "cp-rt-imp", "oid": "22222222-2222-4222-8222-222222222222",
            "anchor": "Oid:22222222-2222-4222-8222-222222222222@t", "expires_at": time.time() + 7 * 3600, "saved_at": time.time()}
-    r = admin.post("/admin/api/copilot/import", json={"provider_id": "copilot", "text": json.dumps(tok), "label": "cp-import"})
+    r = admin.post("/admin/api/copilot/import", json={"provider_id": "ms-copilot", "text": json.dumps(tok), "label": "cp-import"})
     assert r.status_code == 200, r.text
     cid = r.json()["connection_id"]
     st = env["st"]
     sec = st.store.connection_secret(cid)
     assert sec["oid"] == tok["oid"] and sec["expires_at"] > time.time() * 1000 + 6 * 3600_000
     # dán lại cùng tài khoản -> cập nhật, không thêm bản trùng
-    r2 = admin.post("/admin/api/copilot/import", json={"provider_id": "copilot", "text": json.dumps(tok)})
+    r2 = admin.post("/admin/api/copilot/import", json={"provider_id": "ms-copilot", "text": json.dumps(tok)})
     assert r2.json()["connection_id"] == cid
     st.store.delete_connection(cid)
     st.forget_connection(cid)
@@ -179,7 +190,7 @@ def test_copilot_import_token_json(env, admin):
 
 def test_copilot_import_refresh_token_only(env, admin):
     """Chỉ có refresh token: đổi ngay lấy access token, oid lấy từ client_info/JWT."""
-    r = admin.post("/admin/api/copilot/import", json={"provider_id": "copilot", "text": "cp-rt-raw"})
+    r = admin.post("/admin/api/copilot/import", json={"provider_id": "ms-copilot", "text": "cp-rt-raw"})
     assert r.status_code == 200, r.text
     st = env["st"]
     cid = r.json()["connection_id"]
@@ -190,7 +201,7 @@ def test_copilot_import_refresh_token_only(env, admin):
 
 
 def test_copilot_import_dead_refresh_token(env, admin):
-    r = admin.post("/admin/api/copilot/import", json={"provider_id": "copilot", "text": "cp-dead"})
+    r = admin.post("/admin/api/copilot/import", json={"provider_id": "ms-copilot", "text": "cp-dead"})
     assert r.status_code == 502 and "invalid_grant" in r.json()["detail"]
 
 
@@ -198,7 +209,7 @@ def test_copilot_dead_refresh_token_blocks_account(env):
     """Refresh token bị thu hồi: tài khoản bị khóa dài, auto chuyển nguồn khác, keepalive không thử lại."""
     from tests.conftest import run_in_app
     st = env["st"]
-    conn = st.store.add_connection("copilot", "cp-dead", {"access_token": "cp-old", "refresh_token": "cp-dead",
+    conn = st.store.add_connection("ms-copilot", "cp-dead", {"access_token": "cp-old", "refresh_token": "cp-dead",
                                                           "oid": env["mock"].CP_OID, "expires_at": 0, "refreshed_at": 0})
     try:
         before = env["mock"].cp_state["refreshes"]
@@ -259,6 +270,11 @@ def test_copilot_classify_turn_error():
     assert classify_turn_error("Unauthorized token").status == 401
     assert classify_turn_error("Request throttled").status == 429
     assert classify_turn_error("weird").scope == "target"
+    # "token" trong lỗi độ dài không phải lỗi đăng nhập; "generate" chứa "rate" nhưng không phải bị giới hạn
+    long = classify_turn_error("Request exceeds token limit")
+    assert (long.status, long.scope) == (413, "target")
+    assert classify_turn_error("Failed to generate a response").scope == "target"
+    assert classify_turn_error("Rate limit reached for this account").status == 429
     assert resolve_tone("copilot-think") == "Reasoning" and resolve_tone("copilot-fast") == "Chat"
     with pytest.raises(ProviderError):
         resolve_tone("gpt-4o")

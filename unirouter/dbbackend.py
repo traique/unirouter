@@ -121,9 +121,13 @@ class PostgresDB:
         self._connect()
 
     def _connect(self) -> None:
-        import psycopg
-        from psycopg.adapt import Loader
-        from psycopg.rows import dict_row
+        try:
+            import psycopg
+            from psycopg.adapt import Loader
+            from psycopg.rows import dict_row
+        except ImportError as e:
+            raise RuntimeError("Đặt DATABASE_URL thì cần thư viện psycopg: pip install -r requirements-render.txt "
+                               "(hoặc pip install \"psycopg[binary]\")") from e
 
         class _Number(Loader):
             """numeric (SUM/AVG) -> int hoặc float thay cho Decimal, để JSON và phép tính giống SQLite."""

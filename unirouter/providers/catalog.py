@@ -98,7 +98,7 @@ PRESETS: list[dict[str, Any]] = [
                 "khoản phụ. Cookie được tự xoay để giữ phiên, nhưng thỉnh thoảng vẫn phải dán lại.",
     },
     {
-        "id": "copilot", "signup_url": "https://copilot.com", "alias": "cp", "name": "Microsoft Copilot (tài khoản)",
+        "id": "ms-copilot", "signup_url": "https://copilot.com", "alias": "cp", "name": "Microsoft Copilot (tài khoản)",
         "type": "copilot", "base_url": "https://copilot.com",
         "models": ["copilot-auto", "copilot-quick", "copilot-deep"],
         "options": {"license": "Premium", "include_reasoning": True, "max_concurrency": 1},

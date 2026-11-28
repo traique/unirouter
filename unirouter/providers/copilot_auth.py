@@ -179,8 +179,8 @@ async def refresh_tokens(secret: dict[str, Any]) -> dict[str, Any]:
         data["X-AnchorMailbox"] = secret["anchor"]
     url = f"{cp.TOKEN_URL}?brk_client_id={cp.BROKER_CLIENT_ID}"
     try:
-        resp = await http.curl_session().post(url, data=data, headers={"Origin": cp.TOKEN_ORIGIN}, timeout=30,
-                                              **_kw(**http.hv(url)))
+        resp = await http.curl_session(stateless=True).post(url, data=data, headers={"Origin": cp.TOKEN_ORIGIN},
+                                                            timeout=30, **_kw(**http.hv(url)))
     except Exception as e:  # noqa: BLE001 - curl_cffi.CurlError
         raise ProviderError(502, f"Không kết nối được login.microsoftonline.com: {e}", "account", 120) from e
     try:

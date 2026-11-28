@@ -42,14 +42,14 @@ class BodyLimit:
             if message["type"] == "http.request":
                 seen += len(message.get("body") or b"")
                 if seen > self.max_bytes:
-                    raise HTTPException(413, f"Body vượt quá {self.max_bytes // (1024 * 1024)} MB")
+                    raise HTTPException(413, f"Body vượt quá {self.max_bytes / (1024 * 1024):g} MB")
             return message
 
         await self.app(scope, limited_receive, send)
 
     async def _reject(self, scope: Scope, send: Send) -> None:
         fmt = "anthropic" if scope["path"].endswith("/messages") else "chat"
-        body = error_body(fmt, 413, f"Body vượt quá {self.max_bytes // (1024 * 1024)} MB")
+        body = error_body(fmt, 413, f"Body vượt quá {self.max_bytes / (1024 * 1024):g} MB")
         await JSONResponse(body, status_code=413)(scope, _drain, send)
 
 

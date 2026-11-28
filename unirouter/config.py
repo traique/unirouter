@@ -74,8 +74,8 @@ GEMINI_WEB_PROXY = _env("GEMINI_WEB_PROXY")
 # Proxy riêng cho Microsoft Copilot (copilot.com / substrate.office.com / login.microsoftonline.com).
 COPILOT_PROXY = _env("COPILOT_PROXY")
 
-# Kích thước body request tối đa (MB). Ảnh base64 trong hội thoại dài có thể tới vài MB; 20 MB là đủ rộng.
-MAX_BODY_MB = float(_env("MAX_BODY_MB", "20"))
+# Kích thước body request tối đa (MB). Gemini Web / Copilot nhận ảnh tới 20 MB, base64 làm to thêm ~33%.
+MAX_BODY_MB = float(_env("MAX_BODY_MB", "30"))
 REQUEST_TIMEOUT = float(_env("REQUEST_TIMEOUT", "300"))
 CONNECT_TIMEOUT = float(_env("CONNECT_TIMEOUT", "15"))
 LOG_LEVEL = _env("LOG_LEVEL", "info")

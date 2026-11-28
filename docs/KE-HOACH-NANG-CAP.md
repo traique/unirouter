@@ -61,7 +61,7 @@ Repo này là fork của `sums001/Windows-Copilot-API`, MIT, commit mới nhất
 **Provider mới `type = "copilot"`, alias `cp`**, preset trong `catalog.py`:
 
 ```
-id: copilot · name: "Microsoft Copilot (tài khoản)" · base_url: https://copilot.com
+id: ms-copilot · name: "Microsoft Copilot (tài khoản)" · base_url: https://copilot.com
 models: copilot-auto, copilot-quick, copilot-deep   (giả lập mode, không phải model thật)
 options: license ("Premium"|"Free"), include_reasoning (true), max_concurrency (1)
 ```

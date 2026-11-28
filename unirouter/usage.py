@@ -27,7 +27,10 @@ class UsageLog:
             (row.get("error") or None) and str(row["error"])[:500], row.get("key_id"),
         ))
         if len(self.queue) > 500:
-            self.flush()
+            try:  # đang trong event loop: ghi ở thread riêng; ngoài loop (test, công cụ) thì ghi luôn
+                asyncio.get_running_loop().create_task(self.aflush())
+            except RuntimeError:
+                self.flush()
 
     def flush(self) -> None:
         rows, self.queue = self.queue, []
@@ -73,8 +76,8 @@ class UsageLog:
 
     def stats(self, hours: int = 24) -> dict[str, Any]:
         """Thống kê cho Tổng quan. Khoảng dài (>6 giờ) đọc bảng usage_hourly tổng hợp sẵn (nhanh, giữ 90 ngày);
-        khoảng ngắn đọc nhật ký thô theo ô 5 phút."""
-        self.flush()
+        khoảng ngắn đọc nhật ký thô theo ô 5 phút. Gọi aflush()/flush() trước để có cả request vừa xong; hàm này
+        chỉ đọc nên chạy được trong thread (asyncio.to_thread) mà không tranh hàng đợi với add()."""
         q = self.store.q
         if hours > 6:
             bucket = 3600_000

@@ -103,7 +103,7 @@ def env():
     st.store.add_connection("gemini-web", "gw-1", {"cookies": {"__Secure-1PSID": "GOODPSID", "SID": "x"}, "rotated_at": 0},
                             {"cookie_fp": "GOODPS…"})
     # access token "cp-old" không phải JWT -> hub từ chối 403 -> provider phải tự làm mới bằng refresh token
-    st.store.add_connection("copilot", "cp-1", {"access_token": "cp-old", "refresh_token": "cp-rt-0",
+    st.store.add_connection("ms-copilot", "cp-1", {"access_token": "cp-old", "refresh_token": "cp-rt-0",
                                                 "oid": mock_upstream.CP_OID, "anchor": f"Oid:{mock_upstream.CP_OID}@t",
                                                 "expires_at": int(time.time() * 1000) + 8 * 3600_000,
                                                 "refreshed_at": int(time.time() * 1000)},

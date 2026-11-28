@@ -167,6 +167,15 @@ def test_dbcopy_cli(tmp_path):
     assert r.returncode == 0 and len(Store(str(dst)).connections) == 2
     r = run(str(src), str(tmp_path / "x.txt"))
     assert r.returncode != 0
+    # gõ sai tên file nguồn: không được tạo file rỗng rồi xóa trắng ĐÍCH
+    r = run(str(tmp_path / "go-sai-ten.db"), str(dst), "--yes")
+    assert r.returncode != 0 and not (tmp_path / "go-sai-ten.db").exists()
+    assert len(Store(str(dst)).connections) == 2
+    empty = tmp_path / "empty.db"
+    Store(str(empty))
+    r = run(str(empty), str(dst), "--yes")
+    assert r.returncode != 0 and "--allow-empty" in r.stderr
+    assert len(Store(str(dst)).connections) == 2
 
 
 def test_database_url_requires_secret_key(tmp_path):
@@ -201,3 +210,45 @@ def test_render_sqlite_warning(env, monkeypatch):
         assert any("DATABASE_URL" in x for x in w)
     else:
         assert not any("DATABASE_URL" in x for x in w)
+
+
+def test_builtin_alias_does_not_clash_with_custom_provider(tmp_path):
+    """Nâng cấp khi người dùng đã có nguồn tùy chỉnh dùng alias của preset mới: không lỗi UNIQUE, preset lấy alias khác."""
+    from unirouter.db import Store
+    path = str(tmp_path / "old.db")
+    st = Store(path)
+    st.x("DELETE FROM providers WHERE id='ms-copilot'")  # giả lập DB trước khi có preset Copilot
+    st.reload()
+    st.upsert_provider({"id": "cp", "name": "Proxy của tôi", "type": "openai", "base_url": "http://x/v1", "models": ["m"]})
+    st.upsert_provider({"id": "copilot", "name": "copilot-server", "type": "openai", "base_url": "http://y/v1",
+                        "models": ["copilot"]})
+    st2 = Store(path)
+    assert st2.providers["cp"]["type"] == "openai" and st2.providers["copilot"]["type"] == "openai"
+    assert st2.providers["ms-copilot"]["type"] == "copilot" and st2.providers["ms-copilot"]["alias"] == "ms-copilot"
+    assert st2.alias_map["cp"] == "cp"
+
+
+def test_hourly_ok_ignores_missing_status(tmp_path):
+    from unirouter.db import Store, now_ms
+    st = Store(str(tmp_path / "a.db"))
+    t = now_ms()
+    st.insert_usage([(t, "k", "chat", "m", "p", "m", "c", None, 5, None, 0, 0, 0, 1, "huỷ", "k1"),
+                     (t, "k", "chat", "m", "p", "m", "c", 200, 5, 2, 0, 0, 0, 1, None, "k1")])
+    row = st.q("SELECT n, ok FROM usage_hourly")[0]
+    raw = st.q("SELECT SUM(CASE WHEN status<400 THEN 1 ELSE 0 END) ok FROM usage")[0]
+    assert (row["n"], row["ok"]) == (2, 1) and raw["ok"] == 1
+
+
+def test_missing_psycopg_gives_clear_error(monkeypatch):
+    import builtins
+
+    from unirouter.dbbackend import PostgresDB
+    real = builtins.__import__
+
+    def no_psycopg(name, *a, **k):
+        if name == "psycopg" or name.startswith("psycopg."):
+            raise ImportError("No module named 'psycopg'")
+        return real(name, *a, **k)
+    monkeypatch.setattr(builtins, "__import__", no_psycopg)
+    with pytest.raises(RuntimeError, match="requirements-render.txt"):
+        PostgresDB("postgresql://u:p@127.0.0.1:5432/x")

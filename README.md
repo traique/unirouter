@@ -78,7 +78,7 @@ docker compose up -d
 | `REQUEST_TIMEOUT` | Thời gian chờ upstream tối đa (giây), mặc định 300. |
 | `GEMINI_WEB_PROXY` | Tùy chọn: proxy riêng cho Gemini web (vd `http://user:pass@host:port`), dùng khi IP máy chủ bị Google bắt xác minh. |
 | `COPILOT_PROXY` | Tùy chọn: proxy riêng cho Microsoft Copilot (copilot.com, substrate.office.com, login.microsoftonline.com). |
-| `MAX_BODY_MB` | Kích thước body request tối đa, mặc định 20 MB. |
+| `MAX_BODY_MB` | Kích thước body request tối đa, mặc định 30 MB (đủ cho ảnh 20 MB dạng base64). |
 | `DATABASE_URL` | Tùy chọn: lưu dữ liệu ở Postgres thay cho SQLite, vd Supabase Session pooler. Đặt biến này thì bắt buộc đặt `SECRET_KEY`. |
 | `DATABASE_SCHEMA` | Schema Postgres chứa bảng của UniRouter, mặc định `unirouter`. |
 

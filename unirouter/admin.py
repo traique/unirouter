@@ -180,9 +180,12 @@ def connection_view(st, c: dict[str, Any]) -> dict[str, Any]:
 
 @router.get("/admin/api/overview")
 async def overview(request: Request, hours: int = 24):
+    import asyncio
+
     require_admin(request)
     st = S(request)
-    stats = st.usage.stats(max(1, min(hours, 24 * 30)))
+    await st.usage.aflush()
+    stats = await asyncio.to_thread(st.usage.stats, max(1, min(hours, 24 * 30)))
     conns = list(st.store.connections.values())
     return {
         "version": config.VERSION,
@@ -711,7 +714,7 @@ async def copilot_import(request: Request):
     require_admin(request)
     st = S(request)
     data = await request.json()
-    pid = str(data.get("provider_id") or "copilot")
+    pid = str(data.get("provider_id") or "ms-copilot")
     provider = st.store.providers.get(pid)
     if not provider or provider["type"] != "copilot":
         raise HTTPException(400, "Provider không phải Copilot")
@@ -780,14 +783,17 @@ async def delete_combo(name: str, request: Request):
 # ------------------------------------------------------------------ api keys
 @router.get("/admin/api/keys")
 async def list_keys(request: Request):
+    import asyncio
+
     require_admin(request)
     st = S(request)
-    st.usage.flush()
+    await st.usage.aflush()
     since = now_ms() - 24 * 3600_000
-    stats = {r["key_id"]: dict(r) for r in st.store.q(
-        "SELECT key_id, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) err, "
+    rows = await asyncio.to_thread(
+        st.store.q, "SELECT key_id, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) err, "
         "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
-        "FROM usage WHERE ts>=? AND key_id IS NOT NULL GROUP BY key_id", (since,))}
+        "FROM usage WHERE ts>=? AND key_id IS NOT NULL GROUP BY key_id", (since,))
+    stats = {r["key_id"]: dict(r) for r in rows}
     out = []
     for key in sorted(st.store.keys.values(), key=lambda k: k["created_at"]):
         item = {k: v for k, v in key.items() if k != "key_hash"}
@@ -872,7 +878,7 @@ async def backup(request: Request):
 
     require_admin(request)
     st = S(request)
-    st.usage.flush()
+    await st.usage.aflush()
     fd, tmp = tempfile.mkstemp(suffix=".db")
     os.close(fd)
     if st.store.kind != "sqlite":

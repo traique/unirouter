@@ -244,15 +244,26 @@ class Store:
             exists = self.q("SELECT 1 FROM providers WHERE id=?", (p["id"],))
             if exists:
                 continue
+            alias = self._free_alias(p["alias"], p["id"])
             self.x(
                 "INSERT INTO providers (id,alias,name,type,base_url,models,headers,options,note,enabled,builtin,created_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,1,1,?)",
-                (p["id"], p["alias"], p["name"], p["type"], p["base_url"], json.dumps(p.get("models", [])),
+                (p["id"], alias, p["name"], p["type"], p["base_url"], json.dumps(p.get("models", [])),
                  json.dumps(p.get("headers", {})), json.dumps(p.get("options", {})), p.get("note", ""), created_ms()),
             )
         for k, v in DEFAULT_SETTINGS.items():
             self.x("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", (k, json.dumps(v)))
         self._retire_codex_models()
+
+    def _free_alias(self, alias: str, pid: str) -> str:
+        """Alias cho provider dựng sẵn mới: nếu nguồn tùy chỉnh của người dùng đã dùng alias đó (hoặc có id trùng,
+        vì client gọi được cả bằng id) thì lấy id của preset, rồi id + "-builtin". Tránh lỗi UNIQUE khi nâng cấp."""
+        def taken(a: str) -> bool:
+            return bool(self.q("SELECT 1 FROM providers WHERE LOWER(alias)=LOWER(?) OR LOWER(id)=LOWER(?)", (a, a)))
+        for cand in (alias, pid, f"{pid}-builtin"):
+            if not taken(cand):
+                return cand
+        return f"{pid}-{uuid.uuid4().hex[:4]}"
 
     def _retire_codex_models(self) -> None:
         """Bỏ model ChatGPT đã bị OpenAI ngừng hỗ trợ khỏi DB cũ, để "auto" không chọn lại rồi lỗi 400."""
@@ -531,7 +542,7 @@ class Store:
             ts, key_name, endpoint, _req, provider, model, _conn, status, lat, ttfb, inp, outp, rtk, _att, _err, key_id = r
             k = ((ts // 3600_000) * 3600_000, provider or "", model or "", key_id or "", endpoint or "")
             a = agg.setdefault(k, [0] * 8)
-            ok = 1 if (status or 0) < 400 else 0
+            ok = 1 if status is not None and status < 400 else 0  # giống CASE WHEN status<400 của nhật ký thô
             a[0] += 1
             a[1] += ok
             a[2] += int(inp or 0)
