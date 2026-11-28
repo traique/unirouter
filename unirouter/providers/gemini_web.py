@@ -265,8 +265,8 @@ class GeminiWebProvider(Provider):
                 raise ProviderError(400, f"Gemini Web không đọc được ảnh #{i + 1} (cần data: base64 hoặc URL "
                                          f"công khai, tối đa {MAX_IMAGE_BYTES // (1024 * 1024)}MB)", "target")
         names = [f"image_{i + 1}.{_EXT.get(ct, 'png')}" for i, (ct, _) in enumerate(loaded)]
-        ids = await asyncio.gather(*(self._upload_cached(ct, data, name) for (ct, data), name in zip(loaded, names)))
-        return list(zip(ids, names))
+        ids = await asyncio.gather(*(self._upload_cached(ct, data, name) for (ct, data), name in zip(loaded, names, strict=True)))
+        return list(zip(ids, names, strict=True))
 
     async def _upload_cached(self, ctype: str, data: bytes, name: str) -> str:
         key = hashlib.sha256(data).hexdigest()

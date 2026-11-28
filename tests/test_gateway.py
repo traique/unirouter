@@ -1190,13 +1190,15 @@ def test_gemini_web_cookies_not_shared_between_accounts(env):
     try:
         import asyncio
         from unirouter.providers import gemini_web_auth as gwa
-        gwa._session = None; gwa._locks.clear()
+        gwa._session = None
+        gwa._locks.clear()
         sess = asyncio.run(gwa.ensure_session(st.store, c2, None, force_rotate=True, refresh_page=True))
         assert sess["cookies"]["__Secure-1PSID"] == "OTHERPSID"
         # cookie xoay của gw-2 nằm trong secret của gw-2, không rò sang gw-1
         c1 = next(c for c in st.store.connections.values() if c["label"] == "gw-1")
         assert st.store.connection_secret(c1["id"])["cookies"]["__Secure-1PSID"] != "OTHERPSID"
-        gwa._session = None; gwa._locks.clear()
+        gwa._session = None
+        gwa._locks.clear()
     finally:
         st.store.delete_connection(c2["id"])
 
@@ -1293,13 +1295,15 @@ def test_gemini_cookie_lifetime_is_recorded(env, admin):
         mock.gw_state["cookie_dead"] = True
         ka = Keepalive(st.store)
         ka._validated[cid] = 10 ** 15  # chưa tới lượt kiểm tra mỗi giờ: phải nhờ tín hiệu xoay thất bại
-        gwa._session = None; gwa._locks.clear()
+        gwa._session = None
+        gwa._locks.clear()
         asyncio.run(ka._gemini(st.store.connections[cid], gwa._now()))
     except Exception as e:  # keepalive báo lỗi qua ProviderError là đúng
         assert "đăng xuất" in str(e)
     finally:
         mock.gw_state["cookie_dead"] = False
-        gwa._session = None; gwa._locks.clear()
+        gwa._session = None
+        gwa._locks.clear()
     try:
         sess = st.store.connections[cid]["meta"]["session"]
         assert sess["died"] and sess["reason"] == "signed_out"
@@ -1375,3 +1379,17 @@ def test_key_providers_migrates_old_db(tmp_path):
     store = Store(str(path))
     k = store.keys["h"]
     assert k["providers"] is None and k["provider_mode"] == "only"
+
+
+def test_body_limit(env):
+    import httpx
+    from unirouter import config as _cfg
+    big = "x" * int(_cfg.MAX_BODY_MB * 1024 * 1024 + 10)
+    r = httpx.post(env["base"] + "/v1/chat/completions", headers={"Authorization": "Bearer master-test"},
+                   json={"model": "mk/ok", "messages": [{"role": "user", "content": big}]}, timeout=30)
+    assert r.status_code == 413
+    assert "MB" in r.json()["error"]["message"]
+    # Anthropic format giữ đúng định dạng lỗi
+    r = httpx.post(env["base"] + "/v1/messages", headers={"x-api-key": "master-test"},
+                   json={"model": "mk/ok", "max_tokens": 5, "messages": [{"role": "user", "content": big}]}, timeout=30)
+    assert r.status_code == 413 and r.json()["type"] == "error"

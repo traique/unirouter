@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from . import config, http
 from .admin import router as admin_router
@@ -12,6 +13,48 @@ from .api import error_body
 from .api import router as api_router
 from .providers import codex_auth, gemini_web_auth
 from .state import AppState
+
+
+class BodyLimit:
+    """Chặn body quá lớn: từ chối sớm theo Content-Length, và đếm byte khi client gửi chunked."""
+
+    def __init__(self, app: ASGIApp, max_bytes: int):
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or self.max_bytes <= 0:
+            await self.app(scope, receive, send)
+            return
+        headers = dict(scope.get("headers") or [])
+        try:
+            declared = int(headers.get(b"content-length", b"0"))
+        except ValueError:
+            declared = 0
+        if declared > self.max_bytes:
+            await self._reject(scope, send)
+            return
+        seen = 0
+
+        async def limited_receive():
+            nonlocal seen
+            message = await receive()
+            if message["type"] == "http.request":
+                seen += len(message.get("body") or b"")
+                if seen > self.max_bytes:
+                    raise HTTPException(413, f"Body vượt quá {self.max_bytes // (1024 * 1024)} MB")
+            return message
+
+        await self.app(scope, limited_receive, send)
+
+    async def _reject(self, scope: Scope, send: Send) -> None:
+        fmt = "anthropic" if scope["path"].endswith("/messages") else "chat"
+        body = error_body(fmt, 413, f"Body vượt quá {self.max_bytes // (1024 * 1024)} MB")
+        await JSONResponse(body, status_code=413)(scope, _drain, send)
+
+
+async def _drain():
+    return {"type": "http.request", "body": b"", "more_body": False}
 
 
 def create_app(state: AppState | None = None) -> FastAPI:
@@ -58,4 +101,5 @@ def create_app(state: AppState | None = None) -> FastAPI:
 
     app.include_router(api_router)
     app.include_router(admin_router)
+    app.add_middleware(BodyLimit, max_bytes=int(config.MAX_BODY_MB * 1024 * 1024))
     return app

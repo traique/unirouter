@@ -1,0 +1,22 @@
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = ["data", "docs"]
+
+[tool.ruff.lint]
+# Chỉ bắt lỗi thật (lỗi cú pháp, biến chưa định nghĩa, import thừa, bug thường gặp), không ép đổi style.
+select = ["E", "F", "W", "B", "UP"]
+ignore = [
+    "E501",   # độ dài dòng: giữ như code hiện tại
+    "E731",   # gán lambda: dùng có chủ đích ở vài chỗ
+    "B008",   # gọi hàm trong giá trị mặc định (FastAPI dependency)
+    "B904",   # raise ... from trong except: không bắt buộc
+    "UP007", "UP045",  # Optional/Union: giữ cách viết hiện có
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["E402", "B011", "B017"]
+"tools/*" = ["E402"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

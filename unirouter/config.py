@@ -66,6 +66,8 @@ PUBLIC_URL = _env("PUBLIC_URL").rstrip("/")
 # Proxy riêng cho Gemini Web (một số IP datacenter bị Google bắt xác minh; để trống = đi thẳng).
 GEMINI_WEB_PROXY = _env("GEMINI_WEB_PROXY")
 
+# Kích thước body request tối đa (MB). Ảnh base64 trong hội thoại dài có thể tới vài MB; 20 MB là đủ rộng.
+MAX_BODY_MB = float(_env("MAX_BODY_MB", "20"))
 REQUEST_TIMEOUT = float(_env("REQUEST_TIMEOUT", "300"))
 CONNECT_TIMEOUT = float(_env("CONNECT_TIMEOUT", "15"))
 LOG_LEVEL = _env("LOG_LEVEL", "info")

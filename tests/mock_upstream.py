@@ -231,7 +231,7 @@ async def gw_app(request: Request):
     if "DEADPSID" in cookie:
         # mô phỏng /sorry/ (Google bắt xác minh)
         return app_html_response("<html><body>unusual traffic detected</body></html>")
-    return app_html_response('<html><script>window.WIZ={"SNlM0e":"%s","cfb2h":"boq_test_1"};</script></html>' % gw_state["at"])
+    return app_html_response('<html><script>window.WIZ={"SNlM0e":"' + gw_state["at"] + '","cfb2h":"boq_test_1"};</script></html>')
 
 
 def app_html_response(html: str):
