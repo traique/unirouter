@@ -1375,3 +1375,38 @@ def test_body_limit(env):
     r = httpx.post(env["base"] + "/v1/messages", headers={"x-api-key": "master-test"},
                    json={"model": "mk/ok", "max_tokens": 5, "messages": [{"role": "user", "content": big}]}, timeout=30)
     assert r.status_code == 413 and r.json()["type"] == "error"
+
+
+def test_admin_static_assets_served(env):
+    import re
+    import httpx
+    html = httpx.get(env["base"] + "/admin").text
+    assets = re.findall(r'/admin/static/([\w.-]+)\?v=([\w.]+)', html)
+    assert {a for a, _ in assets} >= {"admin.css", "core.js", "providers.js", "admin.js"}
+    assert all(v != "__VER__" for _, v in assets)
+    for name, _ in assets:
+        r = httpx.get(env["base"] + f"/admin/static/{name}")
+        assert r.status_code == 200 and r.text.strip(), name
+        assert ("javascript" if name.endswith(".js") else "css") in r.headers["content-type"]
+    assert httpx.get(env["base"] + "/admin/static/..%2Fadmin.html").status_code == 404
+    assert httpx.get(env["base"] + "/admin/static/nope.js").status_code == 404
+
+
+def test_usage_hourly_matches_raw(env):
+    """Bảng usage_hourly tổng hợp lúc ghi phải khớp nhật ký thô; Tổng quan 24 giờ đọc từ bảng này."""
+    st = env["st"]
+    oa(env).chat.completions.create(model="mk/ok", messages=[{"role": "user", "content": "x"}])
+    st.usage.flush()
+    raw = st.store.q("SELECT COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp FROM usage")[0]
+    agg = st.store.q("SELECT SUM(n) n, SUM(ok) ok, SUM(inp) inp FROM usage_hourly")[0]
+    assert (raw["n"], raw["ok"], raw["inp"]) == (agg["n"], agg["ok"], agg["inp"])
+    s24 = st.usage.stats(24)
+    s1 = st.usage.stats(1)
+    assert s24["total"]["n"] >= s1["total"]["n"] > 0 and s24["bucket_ms"] == 3600_000 and s1["bucket_ms"] == 300_000
+    assert any(r["provider"] == "mock" and r["model"] == "ok" for r in s24["by_model"])
+    assert any(r["key_name"] == "master" for r in s24["by_key"])
+    # DB cũ không có usage_hourly: backfill một lần từ nhật ký thô
+    st.store.x("DELETE FROM usage_hourly")
+    st.store._backfill_hourly()
+    agg2 = st.store.q("SELECT SUM(n) n, SUM(ok) ok FROM usage_hourly")[0]
+    assert (agg2["n"], agg2["ok"]) == (raw["n"], raw["ok"])

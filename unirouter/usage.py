@@ -63,22 +63,37 @@ class UsageLog:
         self.flush()
 
     def stats(self, hours: int = 24) -> dict[str, Any]:
+        """Thống kê cho Tổng quan. Khoảng dài (>6 giờ) đọc bảng usage_hourly tổng hợp sẵn (nhanh, giữ 90 ngày);
+        khoảng ngắn đọc nhật ký thô theo ô 5 phút."""
         self.flush()
-        since = now_ms() - hours * 3600_000
         q = self.store.q
-        total = q("SELECT COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
-                  "SUM(COALESCE(output_tokens,0)) outp, SUM(COALESCE(rtk_saved,0)) rtk, AVG(latency_ms) lat "
-                  "FROM usage WHERE ts>=?", (since,))[0]
-        by_model = q("SELECT provider, model, COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
-                     "SUM(COALESCE(output_tokens,0)) outp, AVG(CASE WHEN status<400 THEN ttfb_ms END) ttfb "
-                     "FROM usage WHERE ts>=? AND provider IS NOT NULL GROUP BY provider, model ORDER BY n DESC LIMIT 30",
-                     (since,))
-        by_key = q("SELECT key_name, COUNT(*) n, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
-                   "FROM usage WHERE ts>=? GROUP BY key_name ORDER BY n DESC LIMIT 20", (since,))
-        bucket = 3600_000 if hours > 6 else 300_000
-        series = q("SELECT (ts/?)*? b, COUNT(*) n, SUM(status>=400) err, "
-                   "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok FROM usage WHERE ts>=? GROUP BY b ORDER BY b",
-                   (bucket, bucket, since))
+        if hours > 6:
+            bucket = 3600_000
+            since = (now_ms() // bucket) * bucket - hours * bucket + bucket  # đủ `hours` ô giờ, kể cả giờ hiện tại
+            total = q("SELECT COALESCE(SUM(n),0) n, SUM(ok) ok, SUM(inp) inp, SUM(outp) outp, SUM(rtk) rtk, "
+                      "CASE WHEN SUM(n)>0 THEN SUM(lat_sum)*1.0/SUM(n) END lat FROM usage_hourly WHERE hour>=?", (since,))[0]
+            by_model = q("SELECT provider, model, SUM(n) n, SUM(ok) ok, SUM(inp) inp, SUM(outp) outp, "
+                         "CASE WHEN SUM(ttfb_n)>0 THEN SUM(ttfb_sum)*1.0/SUM(ttfb_n) END ttfb FROM usage_hourly "
+                         "WHERE hour>=? AND provider<>'' GROUP BY provider, model ORDER BY n DESC LIMIT 30", (since,))
+            by_key = q("SELECT MAX(key_name) key_name, SUM(n) n, SUM(inp+outp) tok FROM usage_hourly WHERE hour>=? "
+                       "GROUP BY key_id ORDER BY n DESC LIMIT 20", (since,))
+            series = q("SELECT hour b, SUM(n) n, SUM(n-ok) err, SUM(inp+outp) tok FROM usage_hourly WHERE hour>=? "
+                       "GROUP BY hour ORDER BY hour", (since,))
+        else:
+            bucket = 300_000
+            since = now_ms() - hours * 3600_000
+            total = q("SELECT COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
+                      "SUM(COALESCE(output_tokens,0)) outp, SUM(COALESCE(rtk_saved,0)) rtk, AVG(latency_ms) lat "
+                      "FROM usage WHERE ts>=?", (since,))[0]
+            by_model = q("SELECT provider, model, COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
+                         "SUM(COALESCE(output_tokens,0)) outp, AVG(CASE WHEN status<400 THEN ttfb_ms END) ttfb "
+                         "FROM usage WHERE ts>=? AND provider IS NOT NULL GROUP BY provider, model ORDER BY n DESC LIMIT 30",
+                         (since,))
+            by_key = q("SELECT key_name, COUNT(*) n, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
+                       "FROM usage WHERE ts>=? GROUP BY key_name ORDER BY n DESC LIMIT 20", (since,))
+            series = q("SELECT (ts/?)*? b, COUNT(*) n, SUM(status>=400) err, "
+                       "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok FROM usage WHERE ts>=? GROUP BY b ORDER BY b",
+                       (bucket, bucket, since))
         recent = q("SELECT * FROM usage ORDER BY id DESC LIMIT 60")
         return {
             "hours": hours,

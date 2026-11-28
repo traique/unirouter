@@ -33,7 +33,7 @@ Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một fil
 - **Combo (alias):** đặt một tên model ảo (vd `gpt-4o`) trỏ tới nhiều model thật, với bốn chiến lược: ưu tiên, xoay vòng, nhanh nhất, ngẫu nhiên.
 - **Chịu lỗi tốt:** nhiều key cho mỗi provider, tạm khóa key bị 429/hết hạn mức đến lúc reset, circuit breaker cho nguồn lỗi liên tiếp, chỉ đổi nguồn khi chưa gửi chữ nào cho client.
 - **Bảo mật:** API key riêng cho từng bot (giới hạn model, chọn nguồn trả lời và thứ tự ưu tiên, giới hạn request/phút), token và key provider mã hóa bằng `SECRET_KEY`, trang quản trị chống dò mật khẩu và CSRF.
-- **Trang quản trị** sáng/tối, dùng tốt trên điện thoại: bảng tín hiệu cho biết tài khoản nào khỏe hay lỗi kèm nút sửa ngay tại chỗ; thống kê lưu lượng, lỗi, token theo model và theo key; quản lý nguồn, combo, key; khu thử nghiệm chat, tạo ảnh, embedding; sao lưu dữ liệu một chạm.
+- **Trang quản trị** sáng/tối, dùng tốt trên điện thoại: bảng tín hiệu cho biết tài khoản nào khỏe hay lỗi kèm nút sửa ngay tại chỗ; tình trạng token/cookie của từng tài khoản đăng nhập (ChatGPT, Gemini web, Copilot); thống kê lưu lượng, lỗi, token theo model và theo key (24 giờ và 7 ngày đọc từ bảng tổng hợp theo giờ, giữ 90 ngày); quản lý nguồn, combo, key; khu thử nghiệm chat, tạo ảnh, embedding; sao lưu dữ liệu một chạm.
 - **RTK Token Saver:** nén output tool dài (git diff, grep, log lặp) trước khi gửi lên model, giảm token cho các agent lập trình.
 
 ## Cài đặt nhanh
@@ -177,7 +177,7 @@ Khi model suy nghĩ lâu, UniRouter gửi `: keepalive` mỗi 15 giây để pro
 
 ## Sao lưu và khôi phục
 
-Toàn bộ dữ liệu nằm trong `data/unirouter.db` (cộng `data/secret.key` nếu không đặt `SECRET_KEY`). Tải bản sao bằng nút **Tải bản sao dữ liệu** trong **Cài đặt**. Để khôi phục, dừng app, chép file vào `data/unirouter.db` rồi chạy lại với **cùng `SECRET_KEY`**.
+Toàn bộ dữ liệu nằm trong `data/unirouter.db` (cộng `data/secret.key` nếu không đặt `SECRET_KEY`). Nhật ký request thô giữ theo *Giữ nhật ký (ngày)*; thống kê tổng hợp theo giờ (bảng `usage_hourly`) giữ theo *Giữ thống kê theo giờ*, mặc định 90 ngày. Tải bản sao bằng nút **Tải bản sao dữ liệu** trong **Cài đặt**. Để khôi phục, dừng app, chép file vào `data/unirouter.db` rồi chạy lại với **cùng `SECRET_KEY`**.
 
 ## Lưu ý về ChatGPT
 
@@ -236,5 +236,5 @@ unirouter/
   images.py        lưu tạm ảnh đã tạo
   db.py            SQLite
   admin.py         API trang quản trị
-  static/admin.html
+  static/admin.html, static/admin/*.js, admin.css   trang quản trị, JS tách theo tab (không cần build)
 ```

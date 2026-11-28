@@ -28,6 +28,8 @@ SESSION_MAX_AGE = 12 * 3600
 _signer = URLSafeTimedSerializer(config.SECRET_KEY, salt="admin-session")
 _fails: dict[str, list[float]] = {}
 HTML_PATH = Path(__file__).parent / "static" / "admin.html"
+STATIC_DIR = Path(__file__).parent / "static" / "admin"
+STATIC_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 
 
 def S(request: Request):
@@ -71,7 +73,8 @@ def mask(value: str | None) -> str:
 @router.get("/admin", response_class=HTMLResponse)
 @router.get("/admin/", response_class=HTMLResponse)
 async def admin_page() -> HTMLResponse:
-    return HTMLResponse(HTML_PATH.read_text(encoding="utf-8"), headers={
+    html = HTML_PATH.read_text(encoding="utf-8").replace("__VER__", config.VERSION)
+    return HTMLResponse(html, headers={
         "Cache-Control": "no-store",
         "X-Frame-Options": "DENY",
         "X-Content-Type-Options": "nosniff",
@@ -79,6 +82,16 @@ async def admin_page() -> HTMLResponse:
         "Content-Security-Policy": "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
                                    "img-src 'self' data: blob: https: http:; media-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'",
     })
+
+
+@router.get("/admin/static/{name}")
+async def admin_static(name: str):
+    """CSS/JS của trang quản trị (tách theo tab trong static/admin/). Không nhạy cảm nên không cần đăng nhập."""
+    path = STATIC_DIR / name
+    if "/" in name or ".." in name or path.suffix not in STATIC_TYPES or not path.is_file():
+        raise HTTPException(404, "Không có file này")
+    return FileResponse(path, media_type=STATIC_TYPES[path.suffix],
+                        headers={"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"})
 
 
 @router.post("/admin/api/login")
@@ -833,7 +846,7 @@ async def save_settings(request: Request):
         if k in data:
             clean[k] = bool(data[k])
     for k, lo, hi in (("usage_retention_days", 1, 90), ("usage_max_rows", 1000, 500000),
-                      ("breaker_threshold", 1, 20), ("breaker_cooldown", 5, 3600)):
+                      ("hourly_retention_days", 7, 730), ("breaker_threshold", 1, 20), ("breaker_cooldown", 5, 3600)):
         if k in data:
             clean[k] = max(lo, min(hi, int(data[k])))
     if "default_model" in data:

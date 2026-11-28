@@ -92,6 +92,24 @@ CREATE TABLE IF NOT EXISTS usage (
     error TEXT
 );
 CREATE INDEX IF NOT EXISTS usage_ts ON usage(ts);
+CREATE TABLE IF NOT EXISTS usage_hourly (
+    hour INTEGER NOT NULL,
+    provider TEXT NOT NULL DEFAULT '',
+    model TEXT NOT NULL DEFAULT '',
+    key_id TEXT NOT NULL DEFAULT '',
+    endpoint TEXT NOT NULL DEFAULT '',
+    key_name TEXT,
+    n INTEGER NOT NULL DEFAULT 0,
+    ok INTEGER NOT NULL DEFAULT 0,
+    inp INTEGER NOT NULL DEFAULT 0,
+    outp INTEGER NOT NULL DEFAULT 0,
+    rtk INTEGER NOT NULL DEFAULT 0,
+    lat_sum INTEGER NOT NULL DEFAULT 0,
+    ttfb_sum INTEGER NOT NULL DEFAULT 0,
+    ttfb_n INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (hour, provider, model, key_id, endpoint)
+);
+CREATE INDEX IF NOT EXISTS usage_hourly_hour ON usage_hourly(hour);
 CREATE TABLE IF NOT EXISTS device_logins (
     id TEXT PRIMARY KEY,
     provider_id TEXT NOT NULL,
@@ -111,6 +129,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "unknown_model_fallback": True,  # model lạ -> default_model thay vì báo lỗi
     "usage_retention_days": 7,
     "usage_max_rows": 50000,
+    "hourly_retention_days": 90,   # thống kê tổng hợp theo giờ (nhẹ) giữ lâu hơn nhật ký thô
     "breaker_threshold": 3,
     "breaker_cooldown": 60,
     "log_errors": True,
@@ -158,7 +177,19 @@ class Store:
             self.conn.execute("ALTER TABLE api_keys ADD COLUMN provider_mode TEXT NOT NULL DEFAULT 'only'")
         self.crypto = Crypto(config.FERNET_KEY)
         self._seed()
+        self._backfill_hourly()
         self.reload()
+
+    def _backfill_hourly(self) -> None:
+        """DB cũ chưa có usage_hourly: tổng hợp một lần từ nhật ký thô đang có."""
+        if self.q("SELECT 1 FROM usage_hourly LIMIT 1") or not self.q("SELECT 1 FROM usage LIMIT 1"):
+            return
+        self.x(
+            "INSERT INTO usage_hourly (hour,provider,model,key_id,endpoint,key_name,n,ok,inp,outp,rtk,lat_sum,ttfb_sum,ttfb_n) "
+            "SELECT (ts/3600000)*3600000, COALESCE(provider,''), COALESCE(model,''), COALESCE(key_id,''), COALESCE(endpoint,''), "
+            "MAX(key_name), COUNT(*), SUM(status<400), SUM(COALESCE(input_tokens,0)), SUM(COALESCE(output_tokens,0)), "
+            "SUM(COALESCE(rtk_saved,0)), SUM(COALESCE(latency_ms,0)), SUM(CASE WHEN status<400 THEN COALESCE(ttfb_ms,0) ELSE 0 END), "
+            "SUM(status<400 AND ttfb_ms IS NOT NULL) FROM usage GROUP BY 1,2,3,4,5")
 
     # ------------------------------------------------------------------ utils
     def q(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:
@@ -458,16 +489,43 @@ class Store:
     def insert_usage(self, rows: list[tuple]) -> None:
         if not rows:
             return
+        # Tổng hợp theo giờ ngay lúc ghi: trang Tổng quan 24 giờ / 7 ngày đọc bảng nhỏ này thay vì quét nhật ký thô.
+        agg: dict[tuple, list[int]] = {}
+        names: dict[tuple, Any] = {}
+        for r in rows:
+            ts, key_name, endpoint, _req, provider, model, _conn, status, lat, ttfb, inp, outp, rtk, _att, _err, key_id = r
+            k = ((ts // 3600_000) * 3600_000, provider or "", model or "", key_id or "", endpoint or "")
+            a = agg.setdefault(k, [0] * 8)
+            ok = 1 if (status or 0) < 400 else 0
+            a[0] += 1
+            a[1] += ok
+            a[2] += int(inp or 0)
+            a[3] += int(outp or 0)
+            a[4] += int(rtk or 0)
+            a[5] += int(lat or 0)
+            if ok and ttfb is not None:
+                a[6] += int(ttfb)
+                a[7] += 1
+            names[k] = key_name
         with self.lock:
             self.conn.executemany(
                 "INSERT INTO usage (ts,key_name,endpoint,requested_model,provider,model,connection,status,latency_ms,ttfb_ms,"
                 "input_tokens,output_tokens,rtk_saved,attempts,error,key_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            self.conn.executemany(
+                "INSERT INTO usage_hourly (hour,provider,model,key_id,endpoint,key_name,n,ok,inp,outp,rtk,lat_sum,ttfb_sum,ttfb_n) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour,provider,model,key_id,endpoint) DO UPDATE SET "
+                "key_name=COALESCE(excluded.key_name,key_name), n=n+excluded.n, ok=ok+excluded.ok, inp=inp+excluded.inp, "
+                "outp=outp+excluded.outp, rtk=rtk+excluded.rtk, lat_sum=lat_sum+excluded.lat_sum, "
+                "ttfb_sum=ttfb_sum+excluded.ttfb_sum, ttfb_n=ttfb_n+excluded.ttfb_n",
+                [(*k, names[k], *a) for k, a in agg.items()])
 
     def prune_usage(self) -> None:
         days = int(self.setting("usage_retention_days") or 7)
         self.x("DELETE FROM usage WHERE ts < ?", (now_ms() - days * 86400_000,))
         max_rows = int(self.setting("usage_max_rows") or 50000)
         self.x("DELETE FROM usage WHERE id <= (SELECT id FROM usage ORDER BY id DESC LIMIT 1 OFFSET ?)", (max_rows,))
+        hdays = int(self.setting("hourly_retention_days") or 90)
+        self.x("DELETE FROM usage_hourly WHERE hour < ?", (now_ms() - hdays * 86400_000,))
         self.flush_last_used()
 
     def flush_last_used(self) -> None:
