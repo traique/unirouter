@@ -410,7 +410,7 @@ def test_restricted_key_no_default_fallback(env):
 
 def test_ssrf_guard():
     import asyncio
-    from unirouter.providers.codex import is_public_url
+    from unirouter.media import is_public_url
     assert not asyncio.run(is_public_url("http://127.0.0.1/x.png"))
     assert not asyncio.run(is_public_url("http://169.254.169.254/latest"))
     assert not asyncio.run(is_public_url("file:///etc/passwd"))
@@ -1084,29 +1084,18 @@ def test_gemini_cite_markers_removed():
 
 
 def test_keepalive_rotates_gemini_and_skips_fresh_codex(env):
-    import asyncio
+    from tests.conftest import run_in_app
     from unirouter.keepalive import Keepalive
-    from unirouter.providers import codex_auth as ca
-    from unirouter.providers import gemini_web_auth as gwa
     st, mock = env["st"], env["mock"]
     ka = Keepalive(st.store)
-
-    def fresh_clients():  # asyncio.run tạo loop mới; session/khóa của loop server không dùng chéo được
-        gwa._session, ca._session = None, None
-        gwa._locks.clear()
-        ca._locks.clear()
-
-    fresh_clients()
     rot_before, refresh_before = mock.gw_state["rotations"], mock.calls.get("refresh", 0)
-    asyncio.run(ka._run_once())
+    run_in_app(env, ka._run_once())
     assert mock.gw_state["rotations"] > rot_before          # Gemini: đã xoay
     assert mock.calls.get("refresh", 0) == refresh_before   # Codex vừa refresh gần đây -> không đụng
     # Lượt kế tiếp ngay sau đó: không xoay lại (chưa tới hạn 9 phút), không tải trang lại
     rot_mid = mock.gw_state["rotations"]
-    fresh_clients()
-    asyncio.run(ka._run_once())
+    run_in_app(env, ka._run_once())
     assert mock.gw_state["rotations"] == rot_mid
-    fresh_clients()
 
 
 def test_keepalive_stops_retrying_revoked_codex_refresh(monkeypatch):
@@ -1188,19 +1177,16 @@ def test_gemini_web_cookies_not_shared_between_accounts(env):
     st.store.add_connection("gemini-web", "gw-2", {"cookies": {"__Secure-1PSID": "OTHERPSID"}, "rotated_at": 0}, {"cookie_fp": "OTHER"})
     c2 = next(c for c in st.store.connections.values() if c["label"] == "gw-2")
     try:
-        import asyncio
+        from tests.conftest import run_in_app
         from unirouter.providers import gemini_web_auth as gwa
-        gwa._session = None
-        gwa._locks.clear()
-        sess = asyncio.run(gwa.ensure_session(st.store, c2, None, force_rotate=True, refresh_page=True))
+        sess = run_in_app(env, gwa.ensure_session(st.store, c2, None, force_rotate=True, refresh_page=True))
         assert sess["cookies"]["__Secure-1PSID"] == "OTHERPSID"
         # cookie xoay của gw-2 nằm trong secret của gw-2, không rò sang gw-1
         c1 = next(c for c in st.store.connections.values() if c["label"] == "gw-1")
         assert st.store.connection_secret(c1["id"])["cookies"]["__Secure-1PSID"] != "OTHERPSID"
-        gwa._session = None
-        gwa._locks.clear()
     finally:
         st.store.delete_connection(c2["id"])
+        st.forget_connection(c2["id"])
 
 
 def test_gemini_rotation_ignores_deletions_and_foreign_cookies():
@@ -1275,7 +1261,7 @@ def test_gemini_signed_out_message_is_specific(env, admin):
 def test_gemini_cookie_lifetime_is_recorded(env, admin):
     """Dán cookie -> bắt đầu đo; còn chạy -> ghi mốc; Google từ chối xoay -> kiểm tra ngay, ghi lúc chết;
     dán cookie mới -> phiên cũ vào lịch sử với tuổi thọ."""
-    import asyncio
+    from tests.conftest import run_in_app
     from unirouter.keepalive import Keepalive
     from unirouter.providers import gemini_web_auth as gwa
     st, mock = env["st"], env["mock"]
@@ -1295,15 +1281,11 @@ def test_gemini_cookie_lifetime_is_recorded(env, admin):
         mock.gw_state["cookie_dead"] = True
         ka = Keepalive(st.store)
         ka._validated[cid] = 10 ** 15  # chưa tới lượt kiểm tra mỗi giờ: phải nhờ tín hiệu xoay thất bại
-        gwa._session = None
-        gwa._locks.clear()
-        asyncio.run(ka._gemini(st.store.connections[cid], gwa._now()))
+        run_in_app(env, ka._gemini(st.store.connections[cid], gwa._now()))
     except Exception as e:  # keepalive báo lỗi qua ProviderError là đúng
         assert "đăng xuất" in str(e)
     finally:
         mock.gw_state["cookie_dead"] = False
-        gwa._session = None
-        gwa._locks.clear()
     try:
         sess = st.store.connections[cid]["meta"]["session"]
         assert sess["died"] and sess["reason"] == "signed_out"

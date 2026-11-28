@@ -21,15 +21,13 @@ import re
 import time
 from typing import Any
 
-from curl_cffi.requests import AsyncSession
-
+from .. import http
 from .base import ProviderError
 
 APP_URL = "https://gemini.google.com/app"
 ROTATE_URL = "https://accounts.google.com/RotateCookies"
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
-IMPERSONATE = "chrome"
 # Xoay cookie khi bản hiện tại đã quá ~9 phút (Chrome xoay ~mỗi 10 phút).
 ROTATE_AFTER_MS = 9 * 60 * 1000
 # Token trang (at, bl) ít đổi: giữ trong bộ nhớ 1 giờ để không tải lại trang /app (~1 MB) cho mỗi request.
@@ -117,18 +115,12 @@ class ConsentRequired(Exception):
     """Google chuyển sang trang đồng ý cookie (IP ở châu Âu) — không phải phiên chết."""
 
 log = logging.getLogger("unirouter.gemini_web")
-_session: AsyncSession | None = None
 _locks: dict[str, asyncio.Lock] = {}
 _pages: dict[str, dict[str, Any]] = {}  # connection id -> {"at","bl","ts"}
-
-
-def session() -> AsyncSession:
-    """Một phiên HTTP dùng chung. Mọi request đều gửi cookie tường minh và KHÔNG lưu cookie trả về vào
-    jar của phiên (discard_cookies), để nhiều tài khoản Gemini không lẫn cookie của nhau."""
-    global _session
-    if _session is None:
-        _session = AsyncSession(impersonate=IMPERSONATE, timeout=60)
-    return _session
+# Phiên curl_cffi dùng chung. Mọi request gửi cookie tường minh và KHÔNG lưu cookie trả về vào jar của phiên
+# (discard_cookies), để nhiều tài khoản Gemini không lẫn cookie của nhau.
+session = http.curl_session
+hv = http.hv
 
 
 def _kw(url: str, proxy: str | None, **extra: Any) -> dict[str, Any]:
@@ -138,17 +130,8 @@ def _kw(url: str, proxy: str | None, **extra: Any) -> dict[str, Any]:
     return kw
 
 
-def hv(url: str) -> dict[str, Any]:
-    """HTTP thường (chỉ khi test local với mock) cần ép HTTP/1.1; gemini.google.com (https) để mặc định."""
-    return {"http_version": "v1"} if url.startswith("http://") else {}
-
-
 async def close() -> None:
-    global _session
     _pages.clear()
-    if _session is not None:
-        await _session.close()
-        _session = None
 
 
 def forget(cid: str) -> None:

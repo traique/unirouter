@@ -468,10 +468,16 @@ class Store:
         self.x("DELETE FROM usage WHERE ts < ?", (now_ms() - days * 86400_000,))
         max_rows = int(self.setting("usage_max_rows") or 50000)
         self.x("DELETE FROM usage WHERE id <= (SELECT id FROM usage ORDER BY id DESC LIMIT 1 OFFSET ?)", (max_rows,))
-        # Lưu lại last_used_at của key/connection (chỉ giữ trong RAM giữa các lần prune)
-        for k in self.keys.values():
-            if k.get("last_used_at"):
-                self.x("UPDATE api_keys SET last_used_at=? WHERE id=?", (k["last_used_at"], k["id"]))
-        for c in self.connections.values():
-            if c.get("last_used_at"):
-                self.x("UPDATE connections SET last_used_at=? WHERE id=?", (c["last_used_at"], c["id"]))
+        self.flush_last_used()
+
+    def flush_last_used(self) -> None:
+        """Ghi last_used_at của key/connection xuống DB (trong RAM được cập nhật mỗi request; ghi theo lô)."""
+        with self.lock:
+            for k in self.keys.values():
+                if k.get("last_used_at") and k.get("last_used_at") != k.get("_saved_used"):
+                    self.x("UPDATE api_keys SET last_used_at=? WHERE id=?", (k["last_used_at"], k["id"]))
+                    k["_saved_used"] = k["last_used_at"]
+            for c in self.connections.values():
+                if c.get("last_used_at") and c.get("last_used_at") != c.get("_saved_used"):
+                    self.x("UPDATE connections SET last_used_at=? WHERE id=?", (c["last_used_at"], c["id"]))
+                    c["_saved_used"] = c["last_used_at"]

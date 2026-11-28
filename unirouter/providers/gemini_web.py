@@ -20,17 +20,14 @@ Giới hạn có chủ đích:
 from __future__ import annotations
 
 import asyncio
-import base64
-import binascii
-import hashlib
 import json
 import re
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import AsyncIterator
 from typing import Any
 
+from .. import media
 from ..formats.common import message_images, messages_text  # gom messages thành 1 prompt
 from . import gemini_web_auth as gw
 from .base import CallContext, Event, Provider, ProviderError, Target
@@ -43,14 +40,11 @@ MAX_IMAGES = 10
 MAX_IMAGE_BYTES = 20 * 1024 * 1024
 # Prompt mặc định khi client chỉ gửi ảnh, không kèm chữ (Gemini web không nhận prompt rỗng).
 IMAGE_ONLY_PROMPT = "Describe this image."
-UPLOAD_CACHE_MAX = 512
-# Cache mã file đã upload theo sha256 nội dung ảnh: bot gửi lại cả lịch sử mỗi lượt nên ảnh cũ không phải
-# upload lại. Google giữ file theo hạn ghi trong mã (".../ttl_1d/..."); cache hết hạn sớm hơn để chắc chắn.
-_upload_cache: OrderedDict[str, tuple[str, float]] = OrderedDict()  # sha256 -> (mã file, hết hạn epoch)
-_uploading: dict[str, asyncio.Task] = {}  # cùng ảnh đang upload dở -> dùng chung một lần upload
+# Cache mã file đã upload theo nội dung ảnh (media.UploadCache). Google giữ file theo hạn ghi trong mã
+# (".../ttl_1d/..."); cache hết hạn sớm hơn để chắc chắn.
+_upload_cache = media.UploadCache(512)
 _RE_TTL = re.compile(r"/ttl_(\d+)([dh])/")
-_EXT = {"image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg", "image/webp": "webp", "image/gif": "gif",
-        "image/heic": "heic", "image/heif": "heif", "image/bmp": "bmp"}
+_EXT = media.MIME_EXT
 
 # Dọn nhiễu nội bộ của Gemini khỏi câu trả lời.
 _RE_CODE_BLOCK = re.compile(
@@ -148,34 +142,6 @@ def build_payload(prompt: str, at: str, bl: str, temporary: bool = True,
     return urlencode(body), {"bl": bl}
 
 
-def decode_data_url(url: str) -> tuple[str, bytes] | None:
-    """data:image/...;base64,... -> (content-type, bytes). None nếu không phải ảnh base64 hợp lệ."""
-    head, sep, data = url.partition(",")
-    if not sep or not head.startswith("data:") or ";base64" not in head:
-        return None
-    ctype = head[5:].split(";")[0].strip().lower() or "image/png"
-    if not ctype.startswith("image/"):
-        return None
-    try:
-        raw = base64.b64decode(data, validate=False)
-    except (binascii.Error, ValueError):
-        return None
-    return (ctype, raw) if raw else None
-
-
-async def load_image(url: str) -> tuple[str, bytes] | None:
-    if url.startswith("data:"):
-        got = decode_data_url(url)
-    elif url.startswith(("http://", "https://")):
-        from .codex import download_image
-        got = await download_image(url, MAX_IMAGE_BYTES)
-    else:
-        return None
-    if not got or len(got[1]) > MAX_IMAGE_BYTES:
-        return None
-    return got
-
-
 def upload_ttl(file_id: str) -> float:
     """Số giây được dùng lại mã file: 80% hạn Google ghi trong mã, không rõ hạn thì 1 giờ."""
     m = _RE_TTL.search(file_id)
@@ -259,7 +225,7 @@ class GeminiWebProvider(Provider):
 
     async def _upload_images(self, urls: list[str]) -> list[tuple[str, str]]:
         """Upload mọi ảnh; chỉ cần một ảnh lỗi là báo scope "target" (router thử nguồn khác)."""
-        loaded = await asyncio.gather(*(load_image(u) for u in urls))
+        loaded = await asyncio.gather(*(media.load_image(u, MAX_IMAGE_BYTES) for u in urls))
         for i, got in enumerate(loaded):
             if not got:
                 raise ProviderError(400, f"Gemini Web không đọc được ảnh #{i + 1} (cần data: base64 hoặc URL "
@@ -269,23 +235,7 @@ class GeminiWebProvider(Provider):
         return list(zip(ids, names, strict=True))
 
     async def _upload_cached(self, ctype: str, data: bytes, name: str) -> str:
-        key = hashlib.sha256(data).hexdigest()
-        hit = _upload_cache.get(key)
-        if hit and hit[1] > time.time():
-            _upload_cache.move_to_end(key)
-            return hit[0]
-        task = _uploading.get(key)
-        if task is None:
-            task = asyncio.ensure_future(self._upload(ctype, data, name))
-            _uploading[key] = task
-            # đánh dấu đã đọc lỗi để không bị log "exception was never retrieved" khi mọi request chờ đã hủy
-            task.add_done_callback(lambda t: (_uploading.pop(key, None), t.cancelled() or t.exception()))
-        file_id = await asyncio.shield(task)  # một request bị hủy không hủy upload mà request khác đang chờ
-        _upload_cache[key] = (file_id, time.time() + upload_ttl(file_id))
-        _upload_cache.move_to_end(key)
-        while len(_upload_cache) > UPLOAD_CACHE_MAX:
-            _upload_cache.popitem(last=False)
-        return file_id
+        return await _upload_cache.get(data, lambda: self._upload(ctype, data, name), upload_ttl)
 
     async def _upload(self, ctype: str, data: bytes, name: str) -> str:
         from curl_cffi import CurlMime

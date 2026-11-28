@@ -96,13 +96,18 @@ class Health:
 
 
 class RateLimiter:
+    """Giới hạn request/phút theo key (cửa sổ trượt 60 giây). Cửa sổ rỗng được dọn để dict không phình."""
+
     def __init__(self) -> None:
         self.windows: dict[str, deque[float]] = {}
+        self._swept = 0.0
 
     def allow(self, key: str, rpm: int) -> tuple[bool, float]:
         if rpm <= 0:
             return True, 0.0
         now = time.time()
+        if now - self._swept > 300:
+            self.sweep(now)
         q = self.windows.setdefault(key, deque())
         while q and q[0] <= now - 60:
             q.popleft()
@@ -110,3 +115,12 @@ class RateLimiter:
             return False, 60 - (now - q[0])
         q.append(now)
         return True, 0.0
+
+    def sweep(self, now: float | None = None) -> None:
+        now = now or time.time()
+        self._swept = now
+        for k in [k for k, q in self.windows.items() if not q or q[-1] <= now - 60]:
+            self.windows.pop(k, None)
+
+    def forget(self, key: str) -> None:
+        self.windows.pop(key, None)

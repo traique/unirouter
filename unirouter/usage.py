@@ -43,6 +43,9 @@ class UsageLog:
             await asyncio.sleep(3)
             self.flush()
             tick += 1
+            if tick % 20 == 0:  # ~1 phút: ghi mốc "dùng gần nhất" của key/tài khoản
+                with contextlib.suppress(Exception):
+                    self.store.flush_last_used()
             if tick % 1200 == 1:  # ~1 giờ
                 with contextlib.suppress(Exception):
                     self.store.prune_usage()

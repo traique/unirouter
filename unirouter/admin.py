@@ -810,7 +810,9 @@ async def update_key(kid: str, request: Request):
 @router.delete("/admin/api/keys/{kid}")
 async def delete_key(kid: str, request: Request):
     require_admin(request)
-    S(request).store.delete_key(kid)
+    st = S(request)
+    st.store.delete_key(kid)
+    st.limiter.forget(kid)
     return {"ok": True}
 
 

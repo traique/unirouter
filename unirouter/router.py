@@ -12,7 +12,7 @@ from __future__ import annotations
 import logging
 import random
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -223,12 +223,17 @@ class Router:
     # Provider không làm được tool calling đáng tin -> bỏ khỏi "auto" khi request có tools.
     NO_TOOL_TYPES = {"gemini_web", "copilot"}
 
-    async def open(self, ctx: CallContext, requested: str, allow_default: bool = True,
-                   key: dict[str, Any] | None = None) -> Stream:
-        # Key bị giới hạn model không được "lách" sang model mặc định
-        targets, _ = self.resolve(requested, allow_default=allow_default)
+    async def _attempt(self, requested: str, kind: str, key: dict[str, Any] | None, allow_default: bool,
+                       run: Callable[[Provider, Target, dict[str, Any]], Awaitable[Any]],
+                       ctx: CallContext | None = None, penalize_unknown: bool = True,
+                       ) -> tuple[Any, Target, dict[str, Any], list[dict[str, Any]], float]:
+        """Vòng chọn đích -> tài khoản -> gọi `run` -> fallback, dùng chung cho chat (open) và unary (call).
+
+        Trả về (kết quả của run, target, connection, attempts, mốc bắt đầu monotonic). Hết đích thì ném GatewayError.
+        """
+        targets, _ = self.resolve(requested, allow_default=allow_default, kind=kind)
         queue = self.for_key(list(targets), key)
-        if self._wants_tools(ctx) and len(queue) > 1:
+        if ctx is not None and self._wants_tools(ctx) and len(queue) > 1:
             # auto/combo: bỏ provider không làm được tool khi còn đích khác. Gọi đích danh (1 đích) thì
             # giữ nguyên để provider tự báo lỗi rõ ràng.
             filtered = [t for t in queue if t.provider["type"] not in self.NO_TOOL_TYPES]
@@ -239,85 +244,6 @@ class Router:
         waits: list[float] = []
         swaps = 0
 
-        while queue:
-            target = queue.pop(0)
-            provider = target.provider
-            if not provider["enabled"]:
-                attempts.append({"target": target.label, "error": "provider đang tắt"})
-                continue
-            impl = self.impls.get(provider["type"])
-            if impl is None:
-                continue
-            if ctx.responses_body is not None and provider["type"] != "codex":
-                # /v1/responses chỉ passthrough với Codex; provider khác dùng bản chuyển đổi
-                ctx_use = CallContext(ctx.body, ctx.stream, ctx.endpoint, None, ctx.extras)
-            else:
-                ctx_use = ctx
-            conns = self._connections(provider)
-            if not conns:
-                attempts.append({"target": target.label, "error": "chưa có tài khoản/API key"})
-                continue
-            for conn in conns:
-                cid = conn["id"]
-                if not self.health.available(cid):
-                    waits.append(self.health.wait_seconds(cid))
-                    attempts.append({"target": target.label, "account": conn["label"],
-                                     "error": f"đang tạm khóa {int(self.health.wait_seconds(cid))}s"})
-                    continue
-                started = time.monotonic()
-                try:
-                    use = {**conn, "_secret": self.store.connection_secret(cid)}
-                    it = await impl.open(target, use, ctx_use)
-                    first = await it.__anext__()
-                except StopAsyncIteration:
-                    err = ProviderError(502, "Provider trả về phản hồi rỗng")
-                    self._fail(target, conn, err, started, attempts)
-                    last = err
-                    break
-                except ProviderError as err:
-                    self._fail(target, conn, err, started, attempts)
-                    last = err
-                    if err.scope == "request":
-                        raise GatewayError(err.status, err.message, attempts) from err
-                    if err.scope == "account":
-                        continue  # thử tài khoản khác của cùng provider
-                    if err.scope == "model":
-                        nxt = self._replace_model(target, err, "chat")
-                        if nxt is not None and swaps < MAX_MODEL_SWAPS:
-                            swaps += 1
-                            queue.insert(0, nxt)  # cùng provider, model kế tiếp
-                    break  # thử đích tiếp theo
-                except Exception as e:  # lỗi lạ: không để sập cả request
-                    err = ProviderError(502, f"{type(e).__name__}: {e}")
-                    self._fail(target, conn, err, started, attempts)
-                    last = err
-                    break
-                ttfb = int((time.monotonic() - started) * 1000)
-                self.store.touch_connection(cid)
-                return Stream(first, it, target, conn, started, ttfb, attempts)
-
-        if last is None and waits:
-            raise GatewayError(429, f"Tất cả tài khoản đang bị giới hạn, thử lại sau {int(min(waits)) + 1}s", attempts)
-        if last is None:
-            detail = "; ".join(f"{a['target']}: {a['error']}" for a in attempts) or "không có đích khả dụng"
-            raise GatewayError(503, f"Không có provider khả dụng cho '{requested}' ({detail})", attempts)
-        status = last.status if last.status in (400, 401, 403, 404, 413, 422, 429) else 502
-        if len(attempts) > 1:
-            msg = f"Tất cả {len(attempts)} lượt thử đều lỗi. Lỗi cuối ({attempts[-1]['target']}): {last.message}"
-        else:
-            msg = last.message
-        raise GatewayError(status, msg, attempts)
-
-    async def call(self, kind: str, requested: str, body: dict[str, Any],
-                   allow_default: bool = True, key: dict[str, Any] | None = None,
-                   ) -> tuple[dict[str, Any], Target, dict[str, Any], list[dict[str, Any]], int]:
-        """Gọi endpoint một lần (embeddings / tạo ảnh) với cùng cơ chế chọn đích, xoay tài khoản và fallback."""
-        targets, _ = self.resolve(requested, allow_default=allow_default, kind=kind)
-        queue = self.for_key(list(targets), key)
-        attempts: list[dict[str, Any]] = []
-        last: ProviderError | None = None
-        waits: list[float] = []
-        swaps = 0
         while queue:
             target = queue.pop(0)
             provider = target.provider
@@ -339,41 +265,82 @@ class Router:
                 started = time.monotonic()
                 try:
                     use = {**conn, "_secret": self.store.connection_secret(cid)}
-                    fn = impl.embeddings if kind == "embeddings" else impl.images
-                    data = await fn(target, use, body)
+                    result = await run(impl, target, use)
                 except ProviderError as err:
                     self._fail(target, conn, err, started, attempts)
                     last = err
                     if err.scope == "request":
                         raise GatewayError(err.status, err.message, attempts) from err
                     if err.scope == "account":
-                        continue
+                        continue  # thử tài khoản khác của cùng provider
                     if err.scope == "model":
                         nxt = self._replace_model(target, err, kind)
                         if nxt is not None and swaps < MAX_MODEL_SWAPS:
                             swaps += 1
-                            queue.insert(0, nxt)
-                    break
-                except Exception as e:  # noqa: BLE001 - lỗi lạ (thường do dữ liệu request): không phạt tài khoản
+                            queue.insert(0, nxt)  # cùng provider, model kế tiếp
+                    break  # thử đích tiếp theo
+                except Exception as e:  # noqa: BLE001 - lỗi lạ: không để sập cả request
                     err = ProviderError(502, f"{type(e).__name__}: {e}")
-                    attempts.append({"target": target.label, "account": conn["label"], "status": 502,
-                                     "error": err.message[:300]})
+                    if penalize_unknown:
+                        self._fail(target, conn, err, started, attempts)
+                    else:  # unary: lỗi lạ thường do dữ liệu request -> không phạt tài khoản
+                        attempts.append({"target": target.label, "account": conn["label"], "status": 502,
+                                         "error": err.message[:300]})
                     last = err
                     break
-                ms = int((time.monotonic() - started) * 1000)
                 self.store.touch_connection(cid)
-                self.health.success(cid)
-                self.health.record_latency(target.key, ms, True)
-                return data, target, conn, attempts, ms
+                return result, target, conn, attempts, started
+
         if last is None and waits:
             raise GatewayError(429, f"Tất cả tài khoản đang bị giới hạn, thử lại sau {int(min(waits)) + 1}s", attempts)
+        name = requested or "auto"
         if last is None:
             detail = "; ".join(f"{a['target']}: {a['error']}" for a in attempts) or "không có đích khả dụng"
-            raise GatewayError(503, f"Không có provider khả dụng cho '{requested or 'auto'}' ({detail})", attempts)
+            raise GatewayError(503, f"Không có provider khả dụng cho '{name}' ({detail})", attempts)
         status = last.status if last.status in (400, 401, 403, 404, 413, 422, 429) else 502
-        msg = (f"Tất cả {len(attempts)} lượt thử đều lỗi. Lỗi cuối ({attempts[-1]['target']}): {last.message}"
-               if len(attempts) > 1 else last.message)
+        if len(attempts) > 1:
+            msg = f"Tất cả {len(attempts)} lượt thử đều lỗi. Lỗi cuối ({attempts[-1]['target']}): {last.message}"
+        else:
+            msg = last.message
         raise GatewayError(status, msg, attempts)
+
+    async def open(self, ctx: CallContext, requested: str, allow_default: bool = True,
+                   key: dict[str, Any] | None = None) -> Stream:
+        """Mở stream chat: chỉ đổi đích khi provider chưa phát sự kiện nào."""
+
+        async def run(impl: Provider, target: Target, use: dict[str, Any]) -> tuple[Event, AsyncIterator[Event]]:
+            if ctx.responses_body is not None and target.provider["type"] != "codex":
+                # /v1/responses chỉ passthrough với Codex; provider khác dùng bản chuyển đổi
+                ctx_use = CallContext(ctx.body, ctx.stream, ctx.endpoint, None, ctx.extras)
+            else:
+                ctx_use = ctx
+            it = await impl.open(target, use, ctx_use)
+            try:
+                first = await it.__anext__()
+            except StopAsyncIteration:
+                raise ProviderError(502, "Provider trả về phản hồi rỗng") from None
+            return first, it
+
+        # Key bị giới hạn model không được "lách" sang model mặc định
+        (first, it), target, conn, attempts, started = await self._attempt(requested, "chat", key, allow_default, run, ctx)
+        ttfb = int((time.monotonic() - started) * 1000)
+        return Stream(first, it, target, conn, started, ttfb, attempts)
+
+    async def call(self, kind: str, requested: str, body: dict[str, Any],
+                   allow_default: bool = True, key: dict[str, Any] | None = None,
+                   ) -> tuple[dict[str, Any], Target, dict[str, Any], list[dict[str, Any]], int]:
+        """Gọi endpoint một lần (embeddings / tạo ảnh) với cùng cơ chế chọn đích, xoay tài khoản và fallback."""
+
+        async def run(impl: Provider, target: Target, use: dict[str, Any]) -> dict[str, Any]:
+            fn = impl.embeddings if kind == "embeddings" else impl.images
+            return await fn(target, use, body)
+
+        data, target, conn, attempts, started = await self._attempt(requested, kind, key, allow_default, run,
+                                                                     penalize_unknown=False)
+        ms = int((time.monotonic() - started) * 1000)
+        self.health.success(conn["id"])
+        self.health.record_latency(target.key, ms, True)
+        return data, target, conn, attempts, ms
 
     def _replace_model(self, target: Target, err: ProviderError, kind: str) -> Target | None:
         """Provider không còn hỗ trợ model (vd ChatGPT ngừng gpt-5.5): bỏ model khỏi danh sách provider.
