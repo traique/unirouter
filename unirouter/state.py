@@ -16,7 +16,7 @@ from .usage import UsageLog
 
 class AppState:
     def __init__(self, db_path: str | None = None):
-        self.store = Store(str(db_path or config.DB_PATH))
+        self.store = Store(str(db_path or config.DATABASE_URL or config.DB_PATH))
         self.health = Health(threshold=int(self.store.setting("breaker_threshold")),
                              cooldown=float(self.store.setting("breaker_cooldown")))
         copilot_auth.configure(config.COPILOT_PROXY or None)

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hmac
 import os
-import sqlite3
 import tempfile
 import time
 import uuid
@@ -187,6 +186,7 @@ async def overview(request: Request, hours: int = 24):
     conns = list(st.store.connections.values())
     return {
         "version": config.VERSION,
+        "storage": st.store.kind,
         "stats": stats,
         "counts": {
             "providers": sum(1 for p in st.store.providers.values() if p["enabled"] and st.store.provider_connections(p["id"])),
@@ -201,6 +201,9 @@ async def overview(request: Request, hours: int = 24):
 
 def warnings(st) -> list[str]:
     out = []
+    if config.ON_RENDER and st.store.kind == "sqlite":
+        out.append("Đang chạy trên Render nhưng dữ liệu lưu trong SQLite trên đĩa tạm: Render xóa đĩa mỗi lần khởi động "
+                   "lại hoặc deploy, nên tài khoản và API key sẽ mất. Đặt DATABASE_URL (vd Supabase Session pooler).")
     if not config.SECRET_FROM_ENV:
         out.append("SECRET_KEY đang tự sinh và lưu trong data/secret.key. Nên đặt biến môi trường SECRET_KEY "
                    "để token đã mã hóa không mất khi thư mục data bị xóa.")
@@ -782,7 +785,8 @@ async def list_keys(request: Request):
     st.usage.flush()
     since = now_ms() - 24 * 3600_000
     stats = {r["key_id"]: dict(r) for r in st.store.q(
-        "SELECT key_id, COUNT(*) n, SUM(status>=400) err, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
+        "SELECT key_id, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) err, "
+        "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
         "FROM usage WHERE ts>=? AND key_id IS NOT NULL GROUP BY key_id", (since,))}
     out = []
     for key in sorted(st.store.keys.values(), key=lambda k: k["created_at"]):
@@ -859,21 +863,25 @@ async def save_settings(request: Request):
 # ------------------------------------------------------------------ backup
 @router.get("/admin/api/backup")
 async def backup(request: Request):
-    """Tải bản sao SQLite (token/API key trong đó vẫn được mã hóa bằng SECRET_KEY)."""
+    """Tải bản sao dạng file SQLite (token/API key trong đó vẫn được mã hóa bằng SECRET_KEY).
+
+    Chạy Postgres thì dữ liệu được chép ra một file SQLite mới, nên bản sao luôn cùng định dạng và khôi phục được
+    vào cả hai loại (xem python -m unirouter.dbcopy).
+    """
+    import asyncio
+
     require_admin(request)
     st = S(request)
     st.usage.flush()
     fd, tmp = tempfile.mkstemp(suffix=".db")
     os.close(fd)
+    if st.store.kind != "sqlite":
+        os.remove(tmp)  # Store mới tự tạo file
     try:
-        dst = sqlite3.connect(tmp)
-        try:
-            with st.store.lock:
-                st.store.conn.backup(dst)
-        finally:
-            dst.close()
+        await asyncio.to_thread(st.store.backup_to, tmp)
     except Exception:
-        os.remove(tmp)
+        if os.path.exists(tmp):
+            os.remove(tmp)
         raise
     name = time.strftime("unirouter-%Y%m%d-%H%M.db")
     return FileResponse(tmp, filename=name, media_type="application/octet-stream",

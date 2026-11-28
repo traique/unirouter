@@ -93,13 +93,30 @@ def create_app(state: AppState | None = None) -> FastAPI:
     async def root():
         return RedirectResponse("/admin")
 
+    db_check = {"at": 0.0, "error": None}
+
     @app.get("/health")
     @app.get("/healthz")
     async def health():
+        """Cho UptimeRobot / health check của Render. Kiểm tra CSDL tối đa mỗi phút một lần (Postgres ở xa)."""
+        import asyncio
+        import time
+
         st = app.state.app
-        return {"ok": True, "version": config.VERSION,
+        if time.monotonic() - db_check["at"] > 60:
+            db_check["at"] = time.monotonic()
+            try:
+                await asyncio.to_thread(st.store.ping)
+                db_check["error"] = None
+            except Exception as e:  # noqa: BLE001
+                db_check["error"] = f"{type(e).__name__}: {e}"[:200]
+        body = {"ok": db_check["error"] is None, "version": config.VERSION, "storage": st.store.kind,
                 "providers": sum(1 for p in st.store.providers.values()
                                  if p["enabled"] and st.store.provider_connections(p["id"]))}
+        if db_check["error"]:
+            body["error"] = "Không truy cập được cơ sở dữ liệu: " + db_check["error"]
+            return JSONResponse(body, status_code=503)
+        return body
 
     app.include_router(api_router)
     app.include_router(admin_router)

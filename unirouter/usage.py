@@ -37,18 +37,27 @@ class UsageLog:
             except Exception as e:  # pragma: no cover
                 print(f"[usage] ghi log lỗi: {e}")
 
+    async def aflush(self) -> None:
+        """Như flush() nhưng ghi DB trong thread riêng: Postgres ở xa (Supabase) không làm chậm request đang chạy."""
+        rows, self.queue = self.queue, []
+        if rows:
+            try:
+                await asyncio.to_thread(self.store.insert_usage, rows)
+            except Exception as e:  # pragma: no cover
+                print(f"[usage] ghi log lỗi: {e}")
+
     async def run(self) -> None:
         tick = 0
         while True:
             await asyncio.sleep(3)
-            self.flush()
+            await self.aflush()
             tick += 1
             if tick % 20 == 0:  # ~1 phút: ghi mốc "dùng gần nhất" của key/tài khoản
                 with contextlib.suppress(Exception):
-                    self.store.flush_last_used()
+                    await asyncio.to_thread(self.store.flush_last_used)
             if tick % 1200 == 1:  # ~1 giờ
                 with contextlib.suppress(Exception):
-                    self.store.prune_usage()
+                    await asyncio.to_thread(self.store.prune_usage)
                 with contextlib.suppress(Exception):
                     images.cleanup()
 
@@ -82,18 +91,19 @@ class UsageLog:
         else:
             bucket = 300_000
             since = now_ms() - hours * 3600_000
-            total = q("SELECT COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
+            ok = "SUM(CASE WHEN status<400 THEN 1 ELSE 0 END)"
+            total = q(f"SELECT COUNT(*) n, {ok} ok, SUM(COALESCE(input_tokens,0)) inp, "
                       "SUM(COALESCE(output_tokens,0)) outp, SUM(COALESCE(rtk_saved,0)) rtk, AVG(latency_ms) lat "
                       "FROM usage WHERE ts>=?", (since,))[0]
-            by_model = q("SELECT provider, model, COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp, "
+            by_model = q(f"SELECT provider, model, COUNT(*) n, {ok} ok, SUM(COALESCE(input_tokens,0)) inp, "
                          "SUM(COALESCE(output_tokens,0)) outp, AVG(CASE WHEN status<400 THEN ttfb_ms END) ttfb "
                          "FROM usage WHERE ts>=? AND provider IS NOT NULL GROUP BY provider, model ORDER BY n DESC LIMIT 30",
                          (since,))
             by_key = q("SELECT key_name, COUNT(*) n, SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok "
                        "FROM usage WHERE ts>=? GROUP BY key_name ORDER BY n DESC LIMIT 20", (since,))
-            series = q("SELECT (ts/?)*? b, COUNT(*) n, SUM(status>=400) err, "
+            series = q(f"SELECT (ts/{bucket})*{bucket} b, COUNT(*) n, SUM(CASE WHEN status>=400 THEN 1 ELSE 0 END) err, "
                        "SUM(COALESCE(input_tokens,0)+COALESCE(output_tokens,0)) tok FROM usage WHERE ts>=? GROUP BY b ORDER BY b",
-                       (bucket, bucket, since))
+                       (since,))
         recent = q("SELECT * FROM usage ORDER BY id DESC LIMIT 60")
         return {
             "hours": hours,

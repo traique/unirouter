@@ -1397,7 +1397,8 @@ def test_usage_hourly_matches_raw(env):
     st = env["st"]
     oa(env).chat.completions.create(model="mk/ok", messages=[{"role": "user", "content": "x"}])
     st.usage.flush()
-    raw = st.store.q("SELECT COUNT(*) n, SUM(status<400) ok, SUM(COALESCE(input_tokens,0)) inp FROM usage")[0]
+    raw = st.store.q("SELECT COUNT(*) n, SUM(CASE WHEN status<400 THEN 1 ELSE 0 END) ok, "
+                     "SUM(COALESCE(input_tokens,0)) inp FROM usage")[0]
     agg = st.store.q("SELECT SUM(n) n, SUM(ok) ok, SUM(inp) inp FROM usage_hourly")[0]
     assert (raw["n"], raw["ok"], raw["inp"]) == (agg["n"], agg["ok"], agg["inp"])
     s24 = st.usage.stats(24)

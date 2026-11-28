@@ -2,7 +2,7 @@
 
 Cổng AI tự host: gom ChatGPT, Gemini web, Microsoft Copilot và các nhà cung cấp model (NVIDIA NIM, Groq, OpenRouter, Gemini, Mistral, GitHub Models…) về **một địa chỉ, một API key**. Bot, Claude Code, Codex CLI hay bất kỳ app nào dùng OpenAI SDK đều gọi được, và khi một nguồn lỗi hoặc hết hạn mức thì UniRouter tự chuyển sang nguồn khác.
 
-Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một file SQLite. Chạy thoải mái trên VPS nhỏ hoặc gói hosting miễn phí: khoảng 70–90 MB RAM.
+Viết bằng Python (FastAPI), một tiến trình, dữ liệu trong một file SQLite, hoặc Postgres (Supabase) khi host không có ổ đĩa lâu dài như Render gói free. Chạy thoải mái trên VPS nhỏ hoặc gói hosting miễn phí: khoảng 70–90 MB RAM.
 
 ```
  Bot · Claude Code · Codex CLI · Cursor · n8n · app OpenAI SDK
@@ -79,6 +79,8 @@ docker compose up -d
 | `GEMINI_WEB_PROXY` | Tùy chọn: proxy riêng cho Gemini web (vd `http://user:pass@host:port`), dùng khi IP máy chủ bị Google bắt xác minh. |
 | `COPILOT_PROXY` | Tùy chọn: proxy riêng cho Microsoft Copilot (copilot.com, substrate.office.com, login.microsoftonline.com). |
 | `MAX_BODY_MB` | Kích thước body request tối đa, mặc định 20 MB. |
+| `DATABASE_URL` | Tùy chọn: lưu dữ liệu ở Postgres thay cho SQLite, vd Supabase Session pooler. Đặt biến này thì bắt buộc đặt `SECRET_KEY`. |
+| `DATABASE_SCHEMA` | Schema Postgres chứa bảng của UniRouter, mặc định `unirouter`. |
 
 ## Triển khai trên hosting kiểu panel (Botkeep, Pterodactyl…)
 
@@ -88,6 +90,42 @@ docker compose up -d
 4. Thêm biến `ADMIN_PASSWORD` và `SECRET_KEY` trong mục biến môi trường của panel. Panel ghi biến vào `.env` hay truyền thẳng vào tiến trình đều được.
 5. App tự dùng cổng panel cấp qua `SERVER_PORT`. Kiểm tra bằng `http://<địa-chỉ>:<cổng>/health`, rồi mở `/admin`.
 6. Nên gắn domain có HTTPS nếu panel hỗ trợ, và đặt `PUBLIC_URL` theo domain đó.
+
+## Triển khai trên Render + Supabase
+
+Render gói free xóa ổ đĩa mỗi lần khởi động lại hoặc deploy, nên bản chạy trên Render lưu dữ liệu ở Postgres của Supabase. Bản này độc lập với bản trên Botkeep: hai bản có dữ liệu riêng, Botkeep vẫn dùng SQLite như cũ.
+
+**1. Supabase**
+
+1. Tạo project mới, chọn region gần Render, ví dụ Southeast Asia (Singapore). Ghi lại mật khẩu database.
+2. Bấm **Connect**, chọn **Session pooler** (cổng 5432) và copy chuỗi kết nối, dạng `postgresql://postgres.<project-ref>:[YOUR-PASSWORD]@aws-0-<region>.pooler.supabase.com:5432/postgres`. Thay `[YOUR-PASSWORD]` bằng mật khẩu; mật khẩu có ký tự đặc biệt như `@ # / ?` thì phải mã hóa URL (vd `@` thành `%40`).
+3. Không dùng *Direct connection* (gói free chỉ có IPv6, Render không kết nối được) và không dùng *Transaction pooler* cổng 6543 (UniRouter sẽ báo lỗi).
+
+UniRouter tự tạo bảng trong schema riêng `unirouter`, không đụng tới bảng khác của project và không lộ qua Data API của Supabase.
+
+**2. Render**
+
+1. **New → Blueprint**, chọn repo này: Render đọc `render.yaml` và tạo web service gói free ở Singapore. Hoặc tạo **Web Service** bằng tay với Build Command `pip install -r requirements-render.txt`, Start Command `python main.py`, Health Check Path `/health`.
+2. Nhập biến môi trường: `ADMIN_PASSWORD`, `SECRET_KEY` (tạo bằng lệnh ở phần Cài đặt nhanh, **không đổi về sau**), `DATABASE_URL` (chuỗi ở bước trên). `PUBLIC_URL` tự lấy địa chỉ `*.onrender.com`, chỉ đặt khi dùng domain riêng.
+3. Deploy xong, mở `https://<tên>.onrender.com/health`: phải thấy `"storage": "postgres"`. Thanh bên của trang quản trị cũng ghi *Phiên bản … · Postgres*.
+
+**3. Giữ Render không ngủ**
+
+Render free ngủ sau 15 phút không có request và mất khoảng một phút để thức dậy. Tạo monitor HTTP(s) trên UptimeRobot trỏ tới `https://<tên>.onrender.com/health`, chu kỳ 5 phút. `/health` kiểm tra kết nối Supabase mỗi phút một lần và trả 503 khi không truy cập được, nên UptimeRobot cũng báo khi Supabase có sự cố. Lượt gọi này cũng giữ project Supabase hoạt động (gói free tạm dừng project sau một tuần ít hoạt động).
+
+Một service chạy 24/7 dùng khoảng 744 trong 750 giờ free mỗi tháng của workspace Render, nên chỉ giữ thức được một service free.
+
+**Lưu ý khi chạy hai bản độc lập**
+
+- **Không dùng chung tài khoản ChatGPT, Gemini web hay Copilot giữa Botkeep và Render.** Token và cookie của chúng tự xoay; hai bản cùng làm mới một tài khoản sẽ làm hỏng phiên, OpenAI có thể thu hồi cả phiên ChatGPT. API key của NVIDIA, Groq, OpenRouter… thì dùng chung được.
+- Ảnh tạo ra trên Render nằm trên đĩa tạm: link ảnh mất khi Render khởi động lại, `b64_json` thì vẫn có.
+- Muốn mang nguồn, combo và API key từ Botkeep sang Render: tải bản sao ở Botkeep, rồi chạy trên máy bạn (cần `pip install -r requirements-render.txt`):
+
+  ```bash
+  python -m unirouter.dbcopy unirouter-botkeep.db "postgresql://...supabase.com:5432/postgres" --skip-logins
+  ```
+
+  `--skip-logins` bỏ tài khoản ChatGPT/Gemini/Copilot. Bản Render khi đó phải đặt **cùng `SECRET_KEY`** với Botkeep để đọc được API key đã mã hóa.
 
 ## Bắt đầu trong trang quản trị
 
@@ -177,7 +215,11 @@ Khi model suy nghĩ lâu, UniRouter gửi `: keepalive` mỗi 15 giây để pro
 
 ## Sao lưu và khôi phục
 
-Toàn bộ dữ liệu nằm trong `data/unirouter.db` (cộng `data/secret.key` nếu không đặt `SECRET_KEY`). Nhật ký request thô giữ theo *Giữ nhật ký (ngày)*; thống kê tổng hợp theo giờ (bảng `usage_hourly`) giữ theo *Giữ thống kê theo giờ*, mặc định 90 ngày. Tải bản sao bằng nút **Tải bản sao dữ liệu** trong **Cài đặt**. Để khôi phục, dừng app, chép file vào `data/unirouter.db` rồi chạy lại với **cùng `SECRET_KEY`**.
+Toàn bộ dữ liệu nằm trong `data/unirouter.db` (cộng `data/secret.key` nếu không đặt `SECRET_KEY`), hoặc trong Postgres khi đặt `DATABASE_URL`. Nhật ký request thô giữ theo *Giữ nhật ký (ngày)*; thống kê tổng hợp theo giờ (bảng `usage_hourly`) giữ theo *Giữ thống kê theo giờ*, mặc định 90 ngày.
+
+- **Sao lưu:** bấm **Tải bản sao dữ liệu** trong **Cài đặt**. File tải về luôn là SQLite, kể cả khi app chạy Postgres.
+- **Khôi phục vào SQLite:** dừng app, chép file vào `data/unirouter.db`, chạy lại với **cùng `SECRET_KEY`**.
+- **Khôi phục vào Postgres:** chạy `python -m unirouter.dbcopy ban-sao.db "postgresql://..."` (thêm `--yes` nếu đích đã có dữ liệu), rồi khởi động lại app với **cùng `SECRET_KEY`**.
 
 ## Lưu ý về ChatGPT
 
@@ -224,6 +266,12 @@ python -m pytest tests -q
 
 Bộ test chạy với upstream giả lập (kể cả WebSocket hub giả của Copilot) và SDK `openai`/`anthropic` thật. CI trên GitHub Actions chạy ruff và test với Python 3.11, 3.12, 3.13.
 
+Chạy lại toàn bộ test trên Postgres (cần một database trống để test):
+
+```bash
+TEST_DATABASE_URL=postgresql://postgres:pw@127.0.0.1:5432/unirouter_test python -m pytest tests -q
+```
+
 ```
 unirouter/
   api.py           endpoint /v1
@@ -234,7 +282,7 @@ unirouter/
   formats/         chuyển đổi Chat ↔ Responses ↔ Anthropic
   rtk.py           nén output tool
   images.py        lưu tạm ảnh đã tạo
-  db.py            SQLite
+  db.py            lưu trữ + cache RAM; dbbackend.py: SQLite hoặc Postgres; dbcopy.py: chép dữ liệu giữa hai loại
   admin.py         API trang quản trị
   static/admin.html, static/admin/*.js, admin.css   trang quản trị, JS tách theo tab (không cần build)
 ```

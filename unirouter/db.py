@@ -1,14 +1,14 @@
-"""SQLite storage + bộ nhớ đệm trong RAM.
+"""Lưu trữ (SQLite mặc định, hoặc Postgres qua DATABASE_URL) + bộ nhớ đệm trong RAM.
 
 Chạy 1 process duy nhất nên cache trong RAM luôn đồng bộ: mọi thay đổi từ /admin
-đều đi qua Store và làm mới cache ngay.
+đều đi qua Store và làm mới cache ngay. SQL viết theo cú pháp SQLite và Postgres cùng hiểu
+(xem dbbackend.py).
 """
 from __future__ import annotations
 
 import hashlib
 import json
 import secrets
-import sqlite3
 import threading
 import time
 import uuid
@@ -17,6 +17,7 @@ from typing import Any
 from cryptography.fernet import Fernet, InvalidToken
 
 from . import config
+from .dbbackend import connect, is_postgres_url
 from .providers.catalog import CODEX_RETIRED_MODELS, PRESETS, codex_base_model
 
 PRESET_BY_ID = {p["id"]: p for p in PRESETS}
@@ -140,6 +141,25 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
+_last_created = 0
+_created_lock = threading.Lock()
+
+
+def created_ms() -> int:
+    """Mốc tạo tăng dần nghiêm ngặt: nhiều dòng tạo trong cùng một mili giây vẫn giữ đúng thứ tự khi ORDER BY
+    created_at (Postgres không đảm bảo thứ tự các dòng trùng mốc như SQLite)."""
+    global _last_created
+    with _created_lock:
+        _last_created = max(now_ms(), _last_created + 1)
+        return _last_created
+
+
+# Thứ tự bảng khi chép dữ liệu (bảng cha trước). Dùng cho sao lưu Postgres -> SQLite và công cụ dbcopy.
+TABLES = ("settings", "providers", "connections", "combos", "api_keys", "device_logins", "usage", "usage_hourly")
+# Provider dùng phiên đăng nhập có token/cookie tự xoay: KHÔNG được chạy cùng lúc ở hai bản UniRouter.
+LOGIN_TYPES = ("codex", "gemini_web", "copilot")
+
+
 def hash_key(raw: str) -> str:
     return hashlib.sha256(raw.encode()).hexdigest()
 
@@ -159,22 +179,19 @@ class Crypto:
 
 
 class Store:
-    def __init__(self, path: str):
+    def __init__(self, path: str, schema: str | None = None):
+        """path: đường dẫn file SQLite, hoặc URL postgres:// / postgresql:// (vd Supabase Session pooler)."""
         self.lock = threading.RLock()
-        self.conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA journal_mode=WAL")
-        self.conn.execute("PRAGMA synchronous=NORMAL")
-        self.conn.execute("PRAGMA foreign_keys=ON")
-        self.conn.executescript(SCHEMA)
-        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(usage)")}
-        if "key_id" not in cols:  # nâng cấp DB cũ
-            self.conn.execute("ALTER TABLE usage ADD COLUMN key_id TEXT")
-        key_cols = {r[1] for r in self.conn.execute("PRAGMA table_info(api_keys)")}
+        self.db = connect(path, schema or config.DATABASE_SCHEMA)
+        self.kind = self.db.kind
+        self.db.script(SCHEMA)
+        if "key_id" not in self.db.columns("usage"):  # nâng cấp DB cũ
+            self.db.add_column("usage", "key_id TEXT")
+        key_cols = self.db.columns("api_keys")
         if "providers" not in key_cols:
-            self.conn.execute("ALTER TABLE api_keys ADD COLUMN providers TEXT")
+            self.db.add_column("api_keys", "providers TEXT")
         if "provider_mode" not in key_cols:
-            self.conn.execute("ALTER TABLE api_keys ADD COLUMN provider_mode TEXT NOT NULL DEFAULT 'only'")
+            self.db.add_column("api_keys", "provider_mode TEXT NOT NULL DEFAULT 'only'")
         self.crypto = Crypto(config.FERNET_KEY)
         self._seed()
         self._backfill_hourly()
@@ -187,18 +204,35 @@ class Store:
         self.x(
             "INSERT INTO usage_hourly (hour,provider,model,key_id,endpoint,key_name,n,ok,inp,outp,rtk,lat_sum,ttfb_sum,ttfb_n) "
             "SELECT (ts/3600000)*3600000, COALESCE(provider,''), COALESCE(model,''), COALESCE(key_id,''), COALESCE(endpoint,''), "
-            "MAX(key_name), COUNT(*), SUM(status<400), SUM(COALESCE(input_tokens,0)), SUM(COALESCE(output_tokens,0)), "
-            "SUM(COALESCE(rtk_saved,0)), SUM(COALESCE(latency_ms,0)), SUM(CASE WHEN status<400 THEN COALESCE(ttfb_ms,0) ELSE 0 END), "
-            "SUM(status<400 AND ttfb_ms IS NOT NULL) FROM usage GROUP BY 1,2,3,4,5")
+            "MAX(key_name), COUNT(*), SUM(CASE WHEN status<400 THEN 1 ELSE 0 END), SUM(COALESCE(input_tokens,0)), "
+            "SUM(COALESCE(output_tokens,0)), SUM(COALESCE(rtk_saved,0)), SUM(COALESCE(latency_ms,0)), "
+            "SUM(CASE WHEN status<400 THEN COALESCE(ttfb_ms,0) ELSE 0 END), "
+            "SUM(CASE WHEN status<400 AND ttfb_ms IS NOT NULL THEN 1 ELSE 0 END) FROM usage GROUP BY 1,2,3,4,5")
 
     # ------------------------------------------------------------------ utils
-    def q(self, sql: str, args: tuple | list = ()) -> list[sqlite3.Row]:
+    def q(self, sql: str, args: tuple | list = ()) -> list[Any]:
         with self.lock:
-            return self.conn.execute(sql, args).fetchall()
+            return self.db.query(sql, args)
 
     def x(self, sql: str, args: tuple | list = ()) -> int:
         with self.lock:
-            return self.conn.execute(sql, args).rowcount
+            return self.db.execute(sql, args)
+
+    def ping(self) -> None:
+        with self.lock:
+            self.db.ping()
+
+    def backup_to(self, path: str) -> None:
+        """Ghi bản sao toàn bộ dữ liệu ra một file SQLite (Postgres cũng xuất ra SQLite để tải về/khôi phục)."""
+        if self.kind == "sqlite":
+            with self.lock:
+                self.db.backup_to(path)
+            return
+        dst = Store(path)
+        try:
+            copy_data(self, dst)
+        finally:
+            dst.db.close()
 
     def _seed(self) -> None:
         # Dọn provider giọng nói của bản 1.4.x (đã bỏ tính năng chuyển chữ <-> giọng nói)
@@ -214,10 +248,10 @@ class Store:
                 "INSERT INTO providers (id,alias,name,type,base_url,models,headers,options,note,enabled,builtin,created_at)"
                 " VALUES (?,?,?,?,?,?,?,?,?,1,1,?)",
                 (p["id"], p["alias"], p["name"], p["type"], p["base_url"], json.dumps(p.get("models", [])),
-                 json.dumps(p.get("headers", {})), json.dumps(p.get("options", {})), p.get("note", ""), now_ms()),
+                 json.dumps(p.get("headers", {})), json.dumps(p.get("options", {})), p.get("note", ""), created_ms()),
             )
         for k, v in DEFAULT_SETTINGS.items():
-            self.x("INSERT OR IGNORE INTO settings (key,value) VALUES (?,?)", (k, json.dumps(v)))
+            self.x("INSERT INTO settings (key,value) VALUES (?,?) ON CONFLICT(key) DO NOTHING", (k, json.dumps(v)))
         self._retire_codex_models()
 
     def _retire_codex_models(self) -> None:
@@ -322,7 +356,7 @@ class Store:
                    (*row, pid))
         else:
             self.x("INSERT INTO providers (alias,name,type,base_url,models,headers,options,note,enabled,id,builtin,created_at)"
-                   " VALUES (?,?,?,?,?,?,?,?,?,?,0,?)", (*row, pid, now_ms()))
+                   " VALUES (?,?,?,?,?,?,?,?,?,?,0,?)", (*row, pid, created_ms()))
         self.reload()
         return self.providers[pid]
 
@@ -343,7 +377,7 @@ class Store:
             raise KeyError(provider_id)
         cid = uuid.uuid4().hex[:12]
         self.x("INSERT INTO connections (id,provider_id,label,secret_enc,meta,enabled,priority,created_at) VALUES (?,?,?,?,?,1,?,?)",
-               (cid, provider_id, label[:100], self.crypto.enc(secret), json.dumps(meta or {}), priority, now_ms()))
+               (cid, provider_id, label[:100], self.crypto.enc(secret), json.dumps(meta or {}), priority, created_ms()))
         self.reload()
         return self.connections[cid]
 
@@ -419,14 +453,15 @@ class Store:
                 raise ValueError(f"'{t}' phải có dạng provider/model")
         old = data.get("old_name")
         if old and old.lower() != name.lower():
-            self.x("DELETE FROM combos WHERE name=? COLLATE NOCASE", (old,))
-        self.x("DELETE FROM combos WHERE name=? COLLATE NOCASE", (name,))
+            self.x("DELETE FROM combos WHERE LOWER(name)=LOWER(?)", (old,))
+        self.x("DELETE FROM combos WHERE LOWER(name)=LOWER(?)", (name,))
         self.x("INSERT INTO combos (name,strategy,targets,enabled,note,created_at) VALUES (?,?,?,?,?,?)",
-               (name, strategy, json.dumps(targets), 1 if data.get("enabled", True) else 0, str(data.get("note", "")), now_ms()))
+               (name, strategy, json.dumps(targets), 1 if data.get("enabled", True) else 0, str(data.get("note", "")),
+                created_ms()))
         self.reload()
 
     def delete_combo(self, name: str) -> None:
-        self.x("DELETE FROM combos WHERE name=? COLLATE NOCASE", (name,))
+        self.x("DELETE FROM combos WHERE LOWER(name)=LOWER(?)", (name,))
         self.reload()
 
     # ------------------------------------------------------------------- keys
@@ -456,7 +491,7 @@ class Store:
         self.x("INSERT INTO api_keys (id,name,key_hash,prefix,allowed_models,providers,provider_mode,rpm,enabled,created_at)"
                " VALUES (?,?,?,?,?,?,?,?,1,?)",
                (uuid.uuid4().hex[:12], name[:100], hash_key(raw), raw[:14], json.dumps(allowed_models) if allowed_models else None,
-                prov, mode, max(0, int(rpm)), now_ms()))
+                prov, mode, max(0, int(rpm)), created_ms()))
         self.reload()
         return raw
 
@@ -507,16 +542,18 @@ class Store:
                 a[6] += int(ttfb)
                 a[7] += 1
             names[k] = key_name
-        with self.lock:
-            self.conn.executemany(
+        h = "usage_hourly"
+        with self.lock, self.db.transaction():
+            self.db.executemany(
                 "INSERT INTO usage (ts,key_name,endpoint,requested_model,provider,model,connection,status,latency_ms,ttfb_ms,"
                 "input_tokens,output_tokens,rtk_saved,attempts,error,key_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
-            self.conn.executemany(
+            self.db.executemany(
                 "INSERT INTO usage_hourly (hour,provider,model,key_id,endpoint,key_name,n,ok,inp,outp,rtk,lat_sum,ttfb_sum,ttfb_n) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(hour,provider,model,key_id,endpoint) DO UPDATE SET "
-                "key_name=COALESCE(excluded.key_name,key_name), n=n+excluded.n, ok=ok+excluded.ok, inp=inp+excluded.inp, "
-                "outp=outp+excluded.outp, rtk=rtk+excluded.rtk, lat_sum=lat_sum+excluded.lat_sum, "
-                "ttfb_sum=ttfb_sum+excluded.ttfb_sum, ttfb_n=ttfb_n+excluded.ttfb_n",
+                f"key_name=COALESCE(excluded.key_name,{h}.key_name), n={h}.n+excluded.n, ok={h}.ok+excluded.ok, "
+                f"inp={h}.inp+excluded.inp, outp={h}.outp+excluded.outp, rtk={h}.rtk+excluded.rtk, "
+                f"lat_sum={h}.lat_sum+excluded.lat_sum, ttfb_sum={h}.ttfb_sum+excluded.ttfb_sum, "
+                f"ttfb_n={h}.ttfb_n+excluded.ttfb_n",
                 [(*k, names[k], *a) for k, a in agg.items()])
 
     def prune_usage(self) -> None:
@@ -539,3 +576,42 @@ class Store:
                 if c.get("last_used_at") and c.get("last_used_at") != c.get("_saved_used"):
                     self.x("UPDATE connections SET last_used_at=? WHERE id=?", (c["last_used_at"], c["id"]))
                     c["_saved_used"] = c["last_used_at"]
+
+
+# ---------------------------------------------------------------------- chép dữ liệu
+def copy_data(src: Store, dst: Store, skip_logins: bool = False) -> dict[str, int]:
+    """Chép toàn bộ dữ liệu src -> dst (SQLite <-> Postgres), XÓA dữ liệu cũ của dst. Trả về số dòng mỗi bảng.
+
+    Secret (token, cookie, API key) được chép nguyên dạng đã mã hóa: bản đọc dst phải dùng cùng SECRET_KEY.
+    skip_logins=True: bỏ tài khoản ChatGPT / Gemini Web / Copilot, vì token và cookie của chúng tự xoay, hai bản
+    UniRouter cùng dùng một tài khoản sẽ làm hỏng phiên của nhau.
+    """
+    counts: dict[str, int] = {}
+    login_pids = {r["id"] for r in src.q("SELECT id, type FROM providers") if r["type"] in LOGIN_TYPES}
+    with dst.lock, dst.db.transaction():
+        for table in reversed(TABLES):
+            dst.x(f"DELETE FROM {table}")
+        for table in TABLES:
+            if skip_logins and table == "device_logins":
+                counts[table] = 0
+                continue
+            rows = [dict(r) for r in src.q(f"SELECT * FROM {table}" + (" ORDER BY id" if table == "usage" else ""))]
+            if skip_logins and table == "connections":
+                rows = [r for r in rows if r["provider_id"] not in login_pids]
+            counts[table] = len(rows)
+            if not rows:
+                continue
+            have = dst.db.columns(table)
+            # id của usage để bên nhận tự sinh (giữ thứ tự nhờ chèn theo id tăng dần)
+            cols = [c for c in rows[0] if c in have and not (table == "usage" and c == "id")]
+            dst.db.executemany(f"INSERT INTO {table} ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                               [tuple(r[c] for c in cols) for r in rows])
+    dst.reload()
+    return counts
+
+
+def open_store(target: str) -> Store:
+    """Mở Store từ đường dẫn SQLite hoặc URL Postgres (dùng cho công cụ dòng lệnh)."""
+    if not is_postgres_url(target) and not target.endswith((".db", ".sqlite", ".sqlite3")):
+        raise ValueError(f"'{target}' không phải file .db hay URL postgres://")
+    return Store(target)

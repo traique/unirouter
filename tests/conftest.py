@@ -13,6 +13,30 @@ sys.path.insert(0, str(ROOT))
 TMP = tempfile.mkdtemp(prefix="unirouter-test-")
 os.environ.update({"DATA_DIR": TMP, "MASTER_API_KEY": "master-test", "ADMIN_PASSWORD": "pw", "ADMIN_USERNAME": "admin",
                    "SECRET_KEY": "test-secret", "COOKIE_SECURE": "false"})
+for _k in ("RENDER", "RENDER_EXTERNAL_URL", "PUBLIC_URL", "DATABASE_URL"):
+    os.environ.pop(_k, None)
+# Đặt TEST_DATABASE_URL (vd postgresql://postgres:pw@127.0.0.1:5432/unirouter_test) để chạy CẢ bộ test trên Postgres.
+# Mỗi lần chạy dùng một schema riêng và xóa schema đó khi xong.
+TEST_PG = os.environ.get("TEST_DATABASE_URL", "").strip()
+PG_SCHEMA = f"unirouter_test_{os.getpid()}"
+if TEST_PG:
+    os.environ["DATABASE_URL"] = TEST_PG
+    os.environ["DATABASE_SCHEMA"] = PG_SCHEMA
+
+
+def drop_pg_schema(url: str, schema: str) -> None:
+    import psycopg
+
+    with psycopg.connect(url, autocommit=True) as c:
+        c.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+def pytest_sessionfinish(session, exitstatus):
+    if TEST_PG:
+        try:
+            drop_pg_schema(TEST_PG, PG_SCHEMA)
+        except Exception as e:  # noqa: BLE001
+            print(f"không xóa được schema test {PG_SCHEMA}: {e}")
 
 import uvicorn  # noqa: E402
 

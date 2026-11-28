@@ -24,7 +24,7 @@ function fixButtons(c) {
 const loadOverview = loader("#board", async () => {
   const [d, pv] = await Promise.all([api("/admin/api/overview?hours=" + hours()), api("/admin/api/providers")]);
   providers = pv.data;
-  $("#ver").textContent = "Phiên bản " + d.version;
+  $("#ver").textContent = "Phiên bản " + d.version + (d.storage === "postgres" ? " · Postgres" : "");
   const active = providers.filter(p => p.connections.length);
   const conns = allConns().filter(c => c.health !== "disabled");
   const healthy = conns.filter(c => c.health === "ok").length;
